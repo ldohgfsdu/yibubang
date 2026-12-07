@@ -78,3 +78,7 @@ yibubang-web/
 
 # Synthetic SQLite crash-recovery regression fixture
 !test/fixtures/bank_hot_journal.zip
+
+# qixue stage0
+/artifacts/
+/.ci-out/

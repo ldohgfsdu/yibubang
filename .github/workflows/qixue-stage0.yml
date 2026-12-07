@@ -1,0 +1,270 @@
+name: qixue-stage0
+
+# 阶段 0 门禁流水线
+# 原则：
+#   1 Runner 与全部工具链版本显式锁定，不使用 -latest / channel: stable
+#   2 原版构建、奇学补丁构建、Rust FFI 探针分别产出可追溯产物
+#   3 全部产物带 SHA-256
+#   4 不引用任何 secrets，不产生签名密钥；产物为 debug 签名，仅用于验证
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, integration]
+    paths-ignore:
+      - 'docs/**'
+      - '**.md'
+
+permissions:
+  contents: read
+
+env:
+  FLUTTER_VERSION: '3.44.6'
+  JAVA_VERSION: '17'
+  NDK_VERSION: '28.2.13676358'
+  RUST_VERSION: '1.91.1'
+  CARGO_NDK_VERSION: '4.1.2'
+  RUST_TARGET: 'aarch64-linux-android'
+
+jobs:
+  # ---------- 静态检查与测试 ----------
+  verify:
+    name: analyze + test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Record environment
+        run: |
+          {
+            echo "runner=$ImageOS $ImageVersion"
+            echo "kernel=$(uname -r)"
+            echo "arch=$(uname -m)"
+            echo "commit=$(git rev-parse HEAD)"
+            echo "commit_date=$(git log -1 --format=%cI)"
+          } | tee env.txt
+          cat env.txt
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: ${{ env.JAVA_VERSION }}
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: false
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Flutter version pin check
+        run: |
+          flutter --version | tee flutter_version.txt
+          grep -q "Flutter ${FLUTTER_VERSION}" flutter_version.txt \
+            || { echo "::error::Flutter 版本与锁定值不符"; exit 1; }
+
+      - name: Cache pub
+        uses: actions/cache@v4
+        with:
+          path: ~/.pub-cache
+          key: pub-${{ runner.os }}-${{ env.FLUTTER_VERSION }}-${{ hashFiles('**/pubspec.lock') }}
+          restore-keys: pub-${{ runner.os }}-${{ env.FLUTTER_VERSION }}-
+
+      - name: pub get
+        run: flutter pub get
+
+      - name: analyze
+        run: |
+          set -o pipefail
+          flutter analyze --no-fatal-infos 2>&1 | tee analyze.log
+
+      - name: test
+        run: |
+          set -o pipefail
+          flutter test --reporter expanded 2>&1 | tee test.log
+
+      - name: Upload verify artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: verify-${{ github.sha }}
+          path: |
+            env.txt
+            flutter_version.txt
+            analyze.log
+            test.log
+          retention-days: 30
+
+  # ---------- 原版构建（不施加任何奇学改动） ----------
+  build-upstream:
+    name: build upstream apk
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: 'temurin', java-version: '17' }
+      - uses: gradle/actions/setup-gradle@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Install NDK
+        run: |
+          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses >/dev/null || true
+          $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "ndk;${NDK_VERSION}" >/dev/null
+
+      - run: flutter pub get
+
+      - name: build release apk (arm64)
+        run: |
+          set -o pipefail
+          flutter build apk --release --target-platform android-arm64 2>&1 | tee build.log
+
+      - name: Collect
+        run: |
+          mkdir -p out
+          SHA=$(git rev-parse --short HEAD)
+          cp build/app/outputs/flutter-apk/app-release.apk "out/yibubang-upstream-${SHA}-arm64.apk"
+          cd out && sha256sum *.apk > SHA256SUMS.txt && cat SHA256SUMS.txt
+          cp ../build.log . 2>/dev/null || true
+          cp ../flutter_version.txt . 2>/dev/null || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apk-upstream-${{ github.sha }}
+          path: out/
+          retention-days: 30
+
+  # ---------- 奇学补丁构建 ----------
+  # 当前阶段 0 无补丁，此 job 用于打通流程并验证「打补丁后仍可构建」
+  build-qixue:
+    name: build qixue apk
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: 'temurin', java-version: '17' }
+      - uses: gradle/actions/setup-gradle@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Apply qixue patches
+        run: |
+          set -e
+          if [ -d patches ] && ls patches/*.patch >/dev/null 2>&1; then
+            for p in patches/*.patch; do
+              echo "applying $p"
+              git apply --verbose "$p"
+            done
+            echo "PATCHED=1" >> $GITHUB_ENV
+          else
+            echo "::notice::无 patches 目录或补丁为空，按原版构建（阶段 0 预期状态）"
+            echo "PATCHED=0" >> $GITHUB_ENV
+          fi
+          git diff --stat | tee patches_applied.diff
+
+      - name: Install NDK
+        run: |
+          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses >/dev/null || true
+          $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "ndk;${NDK_VERSION}" >/dev/null
+
+      - run: flutter pub get
+
+      - name: build release apk (arm64)
+        run: |
+          set -o pipefail
+          flutter build apk --release --target-platform android-arm64 2>&1 | tee build.log
+
+      - name: Collect
+        run: |
+          mkdir -p out
+          SHA=$(git rev-parse --short HEAD)
+          cp build/app/outputs/flutter-apk/app-release.apk "out/qixue-${SHA}-arm64.apk"
+          cd out && sha256sum *.apk > SHA256SUMS.txt && cat SHA256SUMS.txt
+          cp ../build.log ../patches_applied.diff . 2>/dev/null || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apk-qixue-${{ github.sha }}
+          path: out/
+          retention-days: 30
+
+  # ---------- Rust FFI 探针 ----------
+  ffi-probe:
+    name: rust ffi probe
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: ${{ env.RUST_TARGET }}
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            src/rust-probe/target
+          key: cargo-${{ runner.os }}-${{ env.RUST_VERSION }}-${{ hashFiles('src/rust-probe/Cargo.lock') }}
+
+      - uses: actions/setup-java@v4
+        with: { distribution: 'temurin', java-version: '17' }
+
+      - name: Install NDK
+        run: |
+          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses >/dev/null || true
+          $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "ndk;${NDK_VERSION}" >/dev/null
+
+      - name: cargo-ndk ${{ env.CARGO_NDK_VERSION }}
+        run: cargo install cargo-ndk --version ${{ env.CARGO_NDK_VERSION }} --locked
+
+      - name: rust unit tests
+        working-directory: src/rust-probe
+        run: |
+          set -o pipefail
+          cargo test --release 2>&1 | tee rust_test.log
+
+      - name: build android arm64 cdylib
+        working-directory: src/rust-probe
+        run: |
+          set -o pipefail
+          cargo ndk -t arm64-v8a -o ../../artifacts/jniLibs build --release 2>&1 | tee ndk_build.log
+          find ../../artifacts/jniLibs -type f -name '*.so' -exec ls -l {} \;
+
+      - name: rustc version record
+        run: |
+          { echo "rustc=$(rustc --version)"; echo "cargo=$(cargo --version)";
+            echo "cargo-ndk=$(cargo ndk --version)"; echo "target=$RUST_TARGET"; } | tee rust_env.txt
+
+      - name: Collect
+        run: |
+          mkdir -p out
+          cp -r artifacts/jniLibs out/ 2>/dev/null || true
+          cp src/rust-probe/rust_test.log src/rust-probe/ndk_build.log rust_env.txt out/ 2>/dev/null || true
+          cd out && find . -type f -name '*.so' -exec sha256sum {} \; > SHA256SUMS.txt && cat SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ffi-probe-${{ github.sha }}
+          path: out/
+          retention-days: 30
