@@ -10,7 +10,7 @@ name: qixue-stage0
 on:
   workflow_dispatch:
   push:
-    branches: [main]
+    branches: [main, integration]
     # 只在这些路径变更时触发；纯文档、标签、其他分支不触发
     paths:
       - 'lib/**'
@@ -21,6 +21,9 @@ on:
       - 'windows/**'
       - 'web/**'
       - 'assets/**'
+      - 'test/**'
+      - 'integration_test/**'
+      - 'analysis_options.yaml'
       - 'pubspec.yaml'
       - 'pubspec.lock'
       - 'backend/**'
@@ -165,14 +168,25 @@ jobs:
           echo "::error::build failed after 3 network retries"
           exit 1
 
-      - name: Collect
+      - name: Collect (fail-closed)
         run: |
+          set -euo pipefail
           mkdir -p out
           SHA=$(git rev-parse --short HEAD)
-          cp build/app/outputs/flutter-apk/app-release.apk "out/yibubang-upstream-${SHA}-arm64.apk"
+          APK=build/app/outputs/flutter-apk/app-release.apk
+          if [ ! -f "$APK" ]; then
+            echo "::error::缺少必需产物 $APK，判定失败"
+            exit 1
+          fi
+          SIZE=$(stat -c%s "$APK")
+          if [ "$SIZE" -lt 20000000 ]; then
+            echo "::error::$APK 体积异常（$SIZE B < 20MB），判定失败"
+            exit 1
+          fi
+          cp "$APK" "out/yibubang-upstream-${SHA}-arm64.apk"
+          cp build.log out/ 2>/dev/null || echo "::warning::build.log 缺失"
           cd out && sha256sum *.apk > SHA256SUMS.txt && cat SHA256SUMS.txt
-          cp ../build.log . 2>/dev/null || true
-          cp ../flutter_version.txt . 2>/dev/null || true
+          echo "APK_SIZE=$SIZE" >> $GITHUB_ENV
 
       - uses: actions/upload-artifact@v4
         with:
@@ -240,13 +254,26 @@ jobs:
           echo "::error::build failed after 3 network retries"
           exit 1
 
-      - name: Collect
+      - name: Collect (fail-closed)
         run: |
+          set -euo pipefail
           mkdir -p out
           SHA=$(git rev-parse --short HEAD)
-          cp build/app/outputs/flutter-apk/app-release.apk "out/qixue-${SHA}-arm64.apk"
+          APK=build/app/outputs/flutter-apk/app-release.apk
+          if [ ! -f "$APK" ]; then
+            echo "::error::缺少必需产物 $APK，判定失败"
+            exit 1
+          fi
+          SIZE=$(stat -c%s "$APK")
+          if [ "$SIZE" -lt 20000000 ]; then
+            echo "::error::$APK 体积异常（$SIZE B < 20MB），判定失败"
+            exit 1
+          fi
+          cp "$APK" "out/qixue-${SHA}-arm64.apk"
+          cp build.log out/ 2>/dev/null || echo "::warning::build.log 缺失"
+          cp patches_applied.diff out/ 2>/dev/null || true
           cd out && sha256sum *.apk > SHA256SUMS.txt && cat SHA256SUMS.txt
-          cp ../build.log ../patches_applied.diff . 2>/dev/null || true
+          echo "APK_SIZE=$SIZE" >> $GITHUB_ENV
 
       - uses: actions/upload-artifact@v4
         with:
@@ -285,6 +312,13 @@ jobs:
           yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses >/dev/null || true
           $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "ndk;${NDK_VERSION}" >/dev/null
 
+      - name: Pin NDK for cargo-ndk
+        run: |
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/${NDK_VERSION}" >> $GITHUB_ENV
+          echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/${NDK_VERSION}" >> $GITHUB_ENV
+          echo "已固定 NDK: $ANDROID_HOME/ndk/${NDK_VERSION}"
+          cat "$ANDROID_HOME/ndk/${NDK_VERSION}/source.properties" | head -3
+
       - name: cargo-ndk ${{ env.CARGO_NDK_VERSION }}
         run: cargo install cargo-ndk --version ${{ env.CARGO_NDK_VERSION }} --locked
 
@@ -304,14 +338,40 @@ jobs:
       - name: rustc version record
         run: |
           { echo "rustc=$(rustc --version)"; echo "cargo=$(cargo --version)";
-            echo "cargo-ndk=$(cargo ndk --version)"; echo "target=$RUST_TARGET"; } | tee rust_env.txt
+            echo "cargo-ndk=$(cargo ndk --version)"; echo "target=$RUST_TARGET";
+            echo "ANDROID_NDK_HOME=${ANDROID_NDK_HOME:-unset}";
+            echo "ndk_source_properties=$(grep -h 'Pkg.Revision' "${ANDROID_NDK_HOME}/source.properties" 2>/dev/null || echo unknown)";
+          } | tee rust_env.txt
 
-      - name: Collect
+      - name: Collect (fail-closed)
         run: |
+          set -euo pipefail
           mkdir -p out
-          cp -r artifacts/jniLibs out/ 2>/dev/null || true
-          cp qixue/rust-probe/rust_test.log qixue/rust-probe/ndk_build.log rust_env.txt out/ 2>/dev/null || true
-          cd out && find . -type f -name '*.so' -exec sha256sum {} \; > SHA256SUMS.txt && cat SHA256SUMS.txt
+          SO=artifacts/jniLibs/arm64-v8a/libqixue_probe.so
+          if [ ! -f "$SO" ]; then
+            echo "::error::缺少必需产物 $SO，判定失败"
+            exit 1
+          fi
+          SIZE=$(stat -c%s "$SO")
+          if [ "$SIZE" -lt 100000 ]; then
+            echo "::error::$SO 体积异常（$SIZE B < 100000 B），判定失败"
+            exit 1
+          fi
+          # ELF AArch64 校验
+          if ! head -c 20 "$SO" | od -An -tx1 | tr -d ' \n' | grep -qi '7f454c46020101000000000000000000000200b7'; then
+            echo "::error::$SO 不是 AArch64 ELF，判定失败"
+            exit 1
+          fi
+          cp "$SO" out/
+          for f in qixue/rust-probe/rust_test.log qixue/rust-probe/ndk_build.log rust_env.txt; do
+            if [ ! -f "$f" ]; then
+              echo "::error::缺少日志 $f，判定失败"
+              exit 1
+            fi
+            cp "$f" out/
+          done
+          cd out && sha256sum *.so > SHA256SUMS.txt && cat SHA256SUMS.txt
+          echo "SO_SIZE=$SIZE" >> $GITHUB_ENV
 
       - uses: actions/upload-artifact@v4
         with:
