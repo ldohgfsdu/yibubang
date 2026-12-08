@@ -10,12 +10,83 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart';
+
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/ai_search.dart';
 import 'ai_search_client.dart';
+
+/// API Key 存储抽象。
+///
+/// 生产实现走 flutter_secure_storage；测试注入内存实现，
+/// 避免 widget 测试依赖平台 Keystore。
+abstract class AiKeyStore {
+  Future<String?> read(String key);
+  Future<void> write(String key, String value);
+  Future<void> delete(String key);
+}
+
+class _SecureKeyStore implements AiKeyStore {
+  static const FlutterSecureStorage _storage = FlutterSecureStorage(
+    aOptions: AndroidOptions(encryptedSharedPreferences: true),
+  );
+
+  @override
+  Future<String?> read(String key) => _storage.read(key: key);
+
+  @override
+  Future<void> write(String key, String value) =>
+      _storage.write(key: key, value: value);
+
+  @override
+  Future<void> delete(String key) => _storage.delete(key: key);
+}
+
+/// 原子保存失败：区分「配置失败」与「Key 失败」，并带出回滚是否也失败。
+class AiModelSaveException implements Exception {
+  const AiModelSaveException({
+    required this.step,
+    required this.message,
+    required this.cause,
+    this.rollbackError,
+  });
+
+  /// 'config' | 'key'
+  final String step;
+  final String message;
+  final Object cause;
+
+  /// 非空表示回滚也失败了，数据可能处于不一致状态，必须明确告知用户
+  final Object? rollbackError;
+
+  bool get rollbackFailed => rollbackError != null;
+
+  @override
+  String toString() {
+    final base = '$message（${_hint(cause)}）';
+    if (rollbackError != null) {
+      return '$base；回滚也失败（${_hint(rollbackError!)}），请到管理页检查并删除该配置';
+    }
+    return base;
+  }
+
+  static String _hint(Object e) {
+    final s = e.toString();
+    if (s.contains('InvalidKeyException') || s.contains('KeyStore')) {
+      return '系统密钥库不可用';
+    }
+    if (s.contains('BAD_DECRYPT') || s.contains('decrypt')) {
+      return '密钥库解密失败';
+    }
+    if (s.contains('MissingPluginException')) {
+      return '安全存储插件未就绪';
+    }
+    return s;
+  }
+}
 
 /// 一个用户自建的 OpenAI-compatible 模型配置。
 ///
@@ -89,27 +160,30 @@ class CustomAiModel {
 
 /// 自定义模型的持久化：配置走 prefs，Key 走安全存储。
 class AiModelRegistry {
-  AiModelRegistry._();
+  AiModelRegistry._({AiKeyStore? keyStore}) : _keyStore = keyStore ?? _SecureKeyStore();
   static final AiModelRegistry instance = AiModelRegistry._();
+
+  /// 测试用：构造一个使用内存 KeyStore 的独立实例
+  @visibleForTesting
+  factory AiModelRegistry.withKeyStore(AiKeyStore keyStore) =>
+      AiModelRegistry._(keyStore: keyStore);
 
   static const String _prefsKey = 'ai_custom_models';
   static const String _keyPrefix = 'ai_custom_apikey_';
 
-  static const FlutterSecureStorage _secure = FlutterSecureStorage(
-    aOptions: AndroidOptions(encryptedSharedPreferences: true),
-  );
+  final AiKeyStore _keyStore;
 
   Future<List<CustomAiModel>> list() async {
     final prefs = await SharedPreferences.getInstance();
     final raw = prefs.getString(_prefsKey);
-    if (raw == null || raw.isEmpty) return const [];
+    if (raw == null || raw.isEmpty) return <CustomAiModel>[];
     try {
       final arr = jsonDecode(raw) as List;
       return arr
           .map((e) => CustomAiModel.fromJson(Map<String, dynamic>.from(e as Map)))
           .toList();
     } catch (_) {
-      return const [];
+      return <CustomAiModel>[];
     }
   }
 
@@ -122,7 +196,9 @@ class AiModelRegistry {
   }
 
   Future<void> upsert(CustomAiModel model) async {
-    final all = await list();
+    // list() 可能来自 JSON 解析或空表，统一复制为可变列表，
+    // 避免 Unsupported operation: Cannot add to an unmodifiable list
+    final all = List<CustomAiModel>.of(await list());
     final idx = all.indexWhere((m) => m.id == model.id);
     if (idx >= 0) {
       all[idx] = model;
@@ -132,8 +208,69 @@ class AiModelRegistry {
     await _saveAll(all);
   }
 
-  Future<void> remove(String id) async {
+  /// 事务式保存：配置 + Key 两步都成功才算保存。
+  ///
+  /// 补偿策略（无事务数据库）：
+  ///   1 先记录旧状态（新增时旧状态为 null）
+  ///   2 写配置 → 写 Key
+  ///   3 任一步失败：把配置恢复为旧状态，并删除本次写入的 Key
+  ///   4 回滚本身失败：抛 [AiModelSaveException] 并带出两个错误，调用方必须显示
+  Future<void> saveAtomically(CustomAiModel model, String apiKey) async {
+    final before = await byId(model.id);
+    final existed = before != null;
+    final oldKey = existed ? await readKey(model.id) : null;
+
+    try {
+      await upsert(model);
+    } catch (e) {
+      throw AiModelSaveException(
+        step: 'config',
+        message: '配置保存失败',
+        cause: e,
+        rollbackError: null,
+      );
+    }
+
+    try {
+      await writeKey(model.id, apiKey);
+    } catch (e) {
+      // Key 写失败 → 配置回滚
+      Object? rollbackError;
+      try {
+        if (existed) {
+          await upsert(before);
+        } else {
+          await remove(model.id);
+        }
+        if (existed && oldKey != null) {
+          await writeKey(model.id, oldKey);
+        }
+      } catch (re) {
+        rollbackError = re;
+      }
+      throw AiModelSaveException(
+        step: 'key',
+        message: 'API Key 保存失败',
+        cause: e,
+        rollbackError: rollbackError,
+      );
+    }
+  }
+
+  /// 扫描「有配置无 Key」或「有 Key 无配置」的不完整状态。
+  /// 用于进程在保存中途被杀后的重启自愈提示。
+  Future<List<CustomAiModel>> findIncomplete() async {
     final all = await list();
+    final bad = <CustomAiModel>[];
+    for (final m in all) {
+      final k = await readKey(m.id);
+      if (k == null || k.isEmpty) bad.add(m);
+    }
+    return bad;
+  }
+
+  Future<void> remove(String id) async {
+    final all = List<CustomAiModel>.of(await list());
     all.removeWhere((m) => m.id == id);
     await _saveAll(all);
     await deleteKey(id);
@@ -150,19 +287,19 @@ class AiModelRegistry {
 
   Future<String?> readKey(String modelId) async {
     try {
-      return await _secure.read(key: '$_keyPrefix$modelId');
+      return await _keyStore.read('$_keyPrefix$modelId');
     } catch (_) {
       return null;
     }
   }
 
   Future<void> writeKey(String modelId, String key) async {
-    await _secure.write(key: '$_keyPrefix$modelId', value: key);
+    await _keyStore.write('$_keyPrefix$modelId', key);
   }
 
   Future<void> deleteKey(String modelId) async {
     try {
-      await _secure.delete(key: '$_keyPrefix$modelId');
+      await _keyStore.delete('$_keyPrefix$modelId');
     } catch (_) {
       // 安全存储不可用时不阻断删除配置
     }
@@ -176,6 +313,26 @@ class AiModelRegistry {
       n++;
     }
     return 'custom-$n';
+  }
+
+  /// 安全存储能力自检：写入 → 读回 → 删除，三步都通才算可用。
+  ///
+  /// 返回 null 表示可用；否则返回可读的失败原因。
+  /// 用固定的探针键，不与真实 Key 混用，结束后立即删除。
+  Future<String?> probeSecureStorage() async {
+    const probeKey = '__qixue_secure_probe__';
+    const probeValue = 'probe-ok';
+    try {
+      await _keyStore.write(probeKey, probeValue);
+      final back = await _keyStore.read(probeKey);
+      await _keyStore.delete(probeKey);
+      if (back != probeValue) {
+        return '读回不一致（期望 probe-ok，实际 ${back ?? 'null'}）';
+      }
+      return null;
+    } catch (e) {
+      return e.toString();
+    }
   }
 }
 
@@ -310,6 +467,7 @@ class OpenAiCompatibleClient implements AiSearchGateway {
 
       final buffer = StringBuffer();
       var sawDone = false;
+      var sawContent = false;
       var usageReported = false;
 
       await for (final payload in _decodeSse(
@@ -338,7 +496,20 @@ class OpenAiCompatibleClient implements AiSearchGateway {
             final text = delta['content'];
             if (text is String && text.isNotEmpty) {
               buffer.write(text);
+              sawContent = true;
               yield AiStreamEvent('delta', {'text': text});
+            } else {
+              // 推理模型（如 hy4flash-free）：content 恒空，正文在 reasoning_content。
+              // 不兼容会让整段回答空白，因此把思考内容作为可见输出，
+              // 并带上 kind 标记供上层区分。
+              final reasoning = delta['reasoning_content'];
+              if (reasoning is String && reasoning.isNotEmpty) {
+                sawContent = true;
+                yield AiStreamEvent('delta', {
+                  'text': reasoning,
+                  'kind': 'reasoning',
+                });
+              }
             }
           }
         }
@@ -354,7 +525,7 @@ class OpenAiCompatibleClient implements AiSearchGateway {
         }
       }
 
-      if (!sawDone && buffer.isEmpty) {
+      if (!sawDone && !sawContent) {
         yield const AiStreamEvent('error', {'message': '连接中断，未收到任何内容'});
         return;
       }

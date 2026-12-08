@@ -857,12 +857,58 @@ class _AiSearchPageState extends State<AiSearchPage>
                           color: scheme.outlineVariant.withValues(alpha: 0.35),
                         ),
                       ),
-                      child: AiAnswerText(
-                        key: ValueKey(turn.id),
-                        text: turn.answer,
-                        citations: turn.citations,
-                        onCitation: _open,
-                        animateReveal: active && duration != Duration.zero,
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          // 推理模型的思考过程：默认折叠，明确标注不是正式答案
+                          if (turn.reasoning.isNotEmpty)
+                            Padding(
+                              padding: const EdgeInsets.only(bottom: 8),
+                              child: ExpansionTile(
+                                tilePadding: EdgeInsets.zero,
+                                childrenPadding: EdgeInsets.zero,
+                                initiallyExpanded: !turn.hasAnswer,
+                                leading: Icon(
+                                  Icons.psychology_outlined,
+                                  size: 18,
+                                  color: scheme.onSurfaceVariant,
+                                ),
+                                title: Text(
+                                  '模型思考过程（非正式答案）',
+                                  style: theme.textTheme.bodySmall?.copyWith(
+                                    color: scheme.onSurfaceVariant,
+                                  ),
+                                ),
+                                children: [
+                                  Container(
+                                    width: double.infinity,
+                                    padding: const EdgeInsets.all(10),
+                                    decoration: BoxDecoration(
+                                      color: scheme.surfaceContainerHighest
+                                          .withValues(alpha: 0.5),
+                                      borderRadius:
+                                          BorderRadius.circular(AppShapes.small),
+                                    ),
+                                    child: Text(
+                                      turn.reasoning,
+                                      style: theme.textTheme.bodySmall?.copyWith(
+                                        color: scheme.onSurfaceVariant,
+                                        height: 1.5,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          if (turn.hasAnswer || turn.answer.isNotEmpty)
+                            AiAnswerText(
+                              key: ValueKey(turn.id),
+                              text: turn.answer,
+                              citations: turn.citations,
+                              onCitation: _open,
+                              animateReveal: active && duration != Duration.zero,
+                            ),
+                        ],
                       ),
                     ),
 

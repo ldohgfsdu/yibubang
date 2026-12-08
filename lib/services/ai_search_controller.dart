@@ -43,7 +43,20 @@ class AiSearchController extends ChangeNotifier {
   Completer<void>? _drained;
   AiTurn? _revealingTurn;
 
-  void _enqueueText(AiTurn turn, String text, {bool lines = false}) {
+  /// 当前打字机目标字段：'answer' 或 'reasoning'
+  String _revealTarget = 'answer';
+
+  void _enqueueText(
+    AiTurn turn,
+    String text, {
+    bool lines = false,
+    String target = 'answer',
+  }) {
+    // 目标字段切换时先把上一段吐完，避免正文与思考内容混在一行
+    if (_revealTarget != target && _pendingText.isNotEmpty) {
+      _flushText();
+    }
+    _revealTarget = target;
     _pendingText += text;
     _revealLines = lines;
     _revealingTurn = turn;
@@ -54,7 +67,13 @@ class AiSearchController extends ChangeNotifier {
       final count = _revealLines
           ? (newline < 0 ? runes.length : newline + 1)
           : (runes.length ~/ 6).clamp(2, 160).clamp(0, runes.length);
-      turn.answer += String.fromCharCodes(runes.take(count));
+      final chunk = String.fromCharCodes(runes.take(count));
+      if (_revealTarget == 'reasoning') {
+        turn.reasoning += chunk;
+      } else {
+        turn.answer += chunk;
+        turn.hasAnswer = true;
+      }
       _pendingText = String.fromCharCodes(runes.skip(count));
       _notify();
       if (_pendingText.isEmpty) _flushText();
@@ -64,7 +83,15 @@ class AiSearchController extends ChangeNotifier {
   void _flushText() {
     _reveal?.cancel();
     _reveal = null;
-    _revealingTurn?.answer += _pendingText;
+    final rest = _pendingText;
+    if (rest.isNotEmpty) {
+      if (_revealTarget == 'reasoning') {
+        _revealingTurn?.reasoning += rest;
+      } else {
+        _revealingTurn?.answer += rest;
+        _revealingTurn?.hasAnswer = true;
+      }
+    }
     _pendingText = '';
     _revealingTurn = null;
     _drained?.complete();
@@ -289,13 +316,17 @@ class AiSearchController extends ChangeNotifier {
                 .toList();
             break;
           case 'delta':
+            // kind=reasoning 是推理模型的思考过程，必须与正式答案分开，
+            // 否则会被当成医学结论展示并落库。
+            final isReasoning = event.data['kind'] == 'reasoning';
             _enqueueText(
               turn,
               event.data['text'] as String,
               lines: event.data['reveal'] == 'lines',
+              target: isReasoning ? 'reasoning' : 'answer',
             );
             turn.status = 'streaming';
-            phase = '正在生成回答';
+            phase = isReasoning ? '模型思考中' : '正在生成回答';
             break;
           case 'model':
             turn.model = event.data['id'] as String?;
@@ -310,11 +341,21 @@ class AiSearchController extends ChangeNotifier {
             await _drained?.future;
             if (generation != _generation || _disposed) break;
             turn.answer = event.data['text'] as String;
+            turn.hasAnswer = turn.answer.isNotEmpty;
             break;
           case 'done':
             await _drained?.future;
             if (generation != _generation || _disposed) break;
-            turn.status = 'complete';
+            if (turn.hasAnswer) {
+              turn.status = 'complete';
+            } else if (turn.reasoning.isNotEmpty) {
+              // 服务商只给了思考过程，没有正式答案：不能算成功。
+              turn.status = 'incomplete';
+              turn.error = '模型只返回了推理过程，未给出正式答案';
+            } else {
+              turn.status = 'error';
+              turn.error = '模型未返回任何内容';
+            }
             break;
           case 'error':
             _flushText();

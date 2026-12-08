@@ -123,6 +123,14 @@ class AiTurn {
   String? error;
   List<AiCitation> citations;
   String? model;
+
+  /// 推理模型（如 DeepSeek-R1 系）的思考内容，与 [answer] 严格分离。
+  /// 只有服务商真的返回 reasoning_content 时才非空。
+  String reasoning;
+
+  /// 本轮是否收到过正式答案（content）。false 表示只有思考过程。
+  bool hasAnswer;
+
   final DateTime createdAt;
   AiTurn({
     required this.id,
@@ -132,6 +140,8 @@ class AiTurn {
     this.error,
     this.citations = const [],
     this.model,
+    this.reasoning = '',
+    this.hasAnswer = false,
     required this.createdAt,
   });
   factory AiTurn.fromJson(Map<String, dynamic> j) => AiTurn(
@@ -141,6 +151,8 @@ class AiTurn {
     status: j['status'] ?? 'interrupted',
     error: j['error'],
     model: j['model'],
+    reasoning: j['reasoning'] ?? '',
+    hasAnswer: j['has_answer'] == true,
     citations: (j['citations'] as List? ?? [])
         .map((c) => AiCitation.fromJson(Map<String, dynamic>.from(c)))
         .toList(),
@@ -153,6 +165,8 @@ class AiTurn {
     'status': status,
     'error': error,
     'model': model,
+    'reasoning': reasoning,
+    'has_answer': hasAnswer,
     'citations': citations.map((c) => c.toJson()).toList(),
     'created_at': createdAt.millisecondsSinceEpoch,
   };
