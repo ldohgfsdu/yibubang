@@ -12,7 +12,6 @@ import 'package:yibubang/core/qixue/qixue_bridge.dart';
 import 'package:yibubang/core/qixue/qixue_store.dart';
 
 import 'qixue_fake_core.dart';
-import 'qixue_test_schema.dart';
 
 const key = QuestionKeyDto(system: '合成-生物化学', optionCount: 4, answerIndex: 1);
 
@@ -20,7 +19,7 @@ Future<QixueAnswerFlow> flowWith(QixueCore? core) async {
   databaseFactory = databaseFactoryFfi;
   final db = await databaseFactory.openDatabase(
     inMemoryDatabasePath,
-    options: OpenDatabaseOptions(version: 1, onCreate: createQixueSchema),
+    options: OpenDatabaseOptions(version: QixueStore.schemaVersion, onCreate: QixueStore.createSchema),
   );
   return QixueAnswerFlow(store: QixueStore.forTesting(db), bridge: core);
 }

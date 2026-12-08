@@ -1,11 +1,13 @@
 // 奇学作答流程（G0.3-C）
 //
 // 唯一事务协调点。顺序不可交换：
-//   ① Rust 校验（合法性/幂等）—— 只判规则，不落库
-//   ② SQLite 事务：写事件 → 读全量事件 → 调 Rust 重投影 → 写投影
+//   ① Core 校验（合法性/幂等）—— 只判规则，不落库
+//   ② SQLite 事务：事务内最终幂等裁决 → 写事件 → 读本隔离范围事件 →
+//      Core 重投影 → 写本隔离范围投影
 //   ③ 只有 ② 整体成功，才允许向 UI 返回「可展示答案」
 //
-// 任何一步失败都不产生虚假成功状态。
+// 隔离范围：learner_id + item_id + item_version + sandbox
+// 投影与事件严格同范围，不允许跨学习者/跨版本/跨 sandbox 串用。
 import 'qixue_bridge.dart';
 import 'qixue_store.dart';
 
@@ -47,6 +49,8 @@ class SubmitOutcome {
     this.correct,
     this.dueAtMs,
     this.reviewReason,
+    this.currentDueAtMs,
+    this.currentReviewReason,
     this.draft,
   });
 
@@ -60,11 +64,16 @@ class SubmitOutcome {
   final String? payloadHash;
   final String? message;
 
-  /// 由 Rust projectTraining 判定的结果；null 表示无法判定
+  /// 本次事件（或 duplicate 时的原始事件）的可信判分
   final bool? correct;
 
+  /// 该事件发生时的任务状态（原始反馈）
   final int? dueAtMs;
   final String? reviewReason;
+
+  /// 当前最新任务状态（可能与原始不同，例如后续事件已重排）
+  final int? currentDueAtMs;
+  final String? currentReviewReason;
 
   /// 失败时保留的草稿，供用户重试（不落库、不产生证据）
   final Map<String, dynamic>? draft;
@@ -78,6 +87,13 @@ class _AbortTx implements Exception {
   final String reason;
 }
 
+/// verdict 合法性校验结果
+class _VerdictCheck {
+  const _VerdictCheck(this.valid, [this.reason]);
+  final bool valid;
+  final String? reason;
+}
+
 class QixueAnswerFlow {
   QixueAnswerFlow({required this.store, QixueCore? bridge}) : _bridge = bridge;
 
@@ -85,6 +101,40 @@ class QixueAnswerFlow {
   final QixueCore? _bridge;
 
   QixueCore? get bridge => _bridge;
+
+  static const _knownOutcomes = {
+    'COMMITTED',
+    'DUPLICATE',
+    'CONFLICT',
+    'REJECTED',
+  };
+
+  /// 完整校验 Core verdict：ok / outcome / eventId / payloadHash 及组合语义
+  _VerdictCheck _checkVerdict(QixueVerdict v, String expectedEventId) {
+    if (!_knownOutcomes.contains(v.outcome)) {
+      return _VerdictCheck(false, '未知 outcome：${v.outcome}');
+    }
+    if (v.eventId.isEmpty || v.eventId != expectedEventId) {
+      return _VerdictCheck(false, 'eventId 不匹配：返回「${v.eventId}」，期望「$expectedEventId」');
+    }
+    switch (v.outcome) {
+      case 'COMMITTED':
+      case 'DUPLICATE':
+        if (!v.ok) return const _VerdictCheck(false, 'ok=false 与 outcome 矛盾');
+        final h = v.payloadHash;
+        if (h == null || h.isEmpty) {
+          return const _VerdictCheck(false, '缺少 payloadHash');
+        }
+        return const _VerdictCheck(true);
+      case 'CONFLICT':
+        // CONFLICT 必须阻断，不允许继续写入
+        return const _VerdictCheck(true);
+      case 'REJECTED':
+        return const _VerdictCheck(true);
+      default:
+        return _VerdictCheck(false, '未处理的 outcome：${v.outcome}');
+    }
+  }
 
   Future<SubmitOutcome> submit({
     required String learnerId,
@@ -101,6 +151,12 @@ class QixueAnswerFlow {
     final conf = Confidence.normalize(confidence);
     final at = occurredAtMs ?? DateTime.now().millisecondsSinceEpoch;
     final eid = eventId ?? _makeEventId(learnerId, itemId, at);
+    final scope = QixueScope(
+      learnerId: learnerId,
+      itemId: itemId,
+      itemVersion: itemVersion,
+      sandbox: sandbox,
+    );
 
     // 提交草稿快照（失败时回传给 UI 供重试，不落库）
     final draftSnapshot = <String, dynamic>{
@@ -115,10 +171,9 @@ class QixueAnswerFlow {
       'sandbox': sandbox,
     };
 
-    // ---------- ① Rust 校验 ----------
+    // ---------- ① Core 校验 ----------
     final b = _bridge;
     if (b == null) {
-      // 奇学模式失败必须阻断反馈，不允许静默降级为普通作答
       return SubmitOutcome(
         status: 'core_unavailable',
         allowFeedback: false,
@@ -159,14 +214,13 @@ class QixueAnswerFlow {
       );
     }
 
-    // 未知或不合法 verdict 一律拒绝，不猜测
-    const known = {'COMMITTED', 'DUPLICATE', 'CONFLICT', 'REJECTED'};
-    if (!known.contains(verdict.outcome)) {
+    final check = _checkVerdict(verdict, eid);
+    if (!check.valid) {
       return SubmitOutcome(
         status: 'rejected',
         allowFeedback: false,
         eventId: eid,
-        message: 'Core 返回未知 verdict：${verdict.outcome}',
+        message: 'Core 返回不合法 verdict：${check.reason}',
         draft: draftSnapshot,
       );
     }
@@ -181,16 +235,31 @@ class QixueAnswerFlow {
       );
     }
 
-    // ---------- ② 事务：写事件 → 重投影 → 写投影 ----------
+    if (verdict.isConflict) {
+      return SubmitOutcome(
+        status: 'conflict',
+        allowFeedback: false,
+        eventId: eid,
+        message: 'Core 判定同一 eventId 内容冲突，已拒绝覆盖',
+        draft: draftSnapshot,
+      );
+    }
+
+    // ---------- ② 事务：幂等裁决 → 写事件 → 重投影 ----------
     int? dueAtMs;
     String? reason;
     bool? correct;
-    String? earlyStatus; // duplicate / conflict（事务内判定）
+    String? earlyStatus;
+    int? currentDueAtMs;
+    String? currentReviewReason;
+    String? originalPayloadHash;
+
     try {
       await store.db.transaction((txn) async {
-        // ---- 事务内最终幂等裁决：比较完整规范化内容 ----
+        // 事务内最终幂等裁决：比较完整规范化内容
         final same = await txn.query('qx_attempt',
             where: 'event_id = ?', whereArgs: [eid], limit: 1);
+
         if (same.isNotEmpty) {
           final row = same.first;
           final identical = row['learner_id'] == learnerId &&
@@ -201,13 +270,80 @@ class QixueAnswerFlow {
               row['confidence'] == conf &&
               row['occurred_at_ms'] == at &&
               row['sandbox'] == (sandbox ? 1 : 0);
-          earlyStatus = identical ? 'duplicate' : 'conflict';
+
           if (!identical) {
             throw _AbortTx('conflict');
           }
-          return; // duplicate：不写库、不重投影
+
+          // duplicate：必须恢复**该原始事件**的可信反馈
+          final originalAt = row['occurred_at_ms'] as int;
+          final originalScope = QixueScope(
+            learnerId: row['learner_id'] as String,
+            itemId: row['item_id'] as String,
+            itemVersion: row['item_version'] as String,
+            sandbox: (row['sandbox'] as int) == 1,
+          );
+          originalPayloadHash = row['payload_hash'] as String?;
+
+          // 只取「原始事件及之前」的同范围事件，重建当时的状态
+          final prefixRows = await txn.query(
+            'qx_attempt',
+            where: '${QixueScope.whereClause} AND '
+                '(occurred_at_ms < ? OR (occurred_at_ms = ? AND event_id <= ?))',
+            whereArgs: [...originalScope.args, originalAt, originalAt, eid],
+            orderBy: 'occurred_at_ms ASC, event_id ASC',
+          );
+
+          final prefixProj = await b.project(
+            index: [MapEntry(originalScope.itemId, questionKey.toJson())],
+            events: _toCoreEvents(prefixRows),
+          );
+          if (prefixProj['ok'] != true) {
+            throw StateError('原始投影失败：${prefixProj['error']}');
+          }
+          final prefixEval = (prefixProj['evaluated'] as List?) ?? const [];
+          final mine = prefixEval.cast<Map<String, dynamic>?>().firstWhere(
+                (e) => e != null && e['event_id'] == eid,
+                orElse: () => null,
+              );
+          if (mine == null) {
+            throw StateError('原始投影未返回该事件判分');
+          }
+          correct = mine['correct'] as bool?;
+
+          final prefixQueue = (prefixProj['queue'] as List?) ?? const [];
+          final originalTask = prefixQueue.cast<Map<String, dynamic>?>().firstWhere(
+                (t) => t != null && t['item_id'] == originalScope.itemId,
+                orElse: () => null,
+              );
+          dueAtMs = originalTask?['due_at_ms'] as int?;
+          reason = originalTask?['reason'] as String?;
+
+          // 当前最新任务状态（可能与原始不同）
+          final currentProj = await b.project(
+            index: [MapEntry(originalScope.itemId, questionKey.toJson())],
+            events: _toCoreEvents(await txn.query(
+              'qx_attempt',
+              where: QixueScope.whereClause,
+              whereArgs: originalScope.args,
+              orderBy: 'occurred_at_ms ASC, event_id ASC',
+            )),
+          );
+          if (currentProj['ok'] == true) {
+            final curQueue = (currentProj['queue'] as List?) ?? const [];
+            final curTask = curQueue.cast<Map<String, dynamic>?>().firstWhere(
+                  (t) => t != null && t['item_id'] == originalScope.itemId,
+                  orElse: () => null,
+                );
+            currentDueAtMs = curTask?['due_at_ms'] as int?;
+            currentReviewReason = curTask?['reason'] as String?;
+          }
+
+          earlyStatus = 'duplicate';
+          return;
         }
 
+        // 新事件：写入
         await store.insertAttempt(txn, {
           'event_id': eid,
           'learner_id': learnerId,
@@ -222,33 +358,23 @@ class QixueAnswerFlow {
           'committed_at_ms': DateTime.now().millisecondsSinceEpoch,
         });
 
-        // ---- 事件集按学习者 / 题目 / 版本 / sandbox 过滤 ----
+        // 读本隔离范围内的全部事件
         final rows = await txn.query(
           'qx_attempt',
-          where: 'learner_id = ? AND item_id = ? AND item_version = ? AND sandbox = ?',
-          whereArgs: [learnerId, itemId, itemVersion, sandbox ? 1 : 0],
+          where: QixueScope.whereClause,
+          whereArgs: scope.args,
           orderBy: 'occurred_at_ms ASC, event_id ASC',
         );
 
         final proj = await b.project(
           index: [MapEntry(itemId, questionKey.toJson())],
-          events: rows
-              .map((r) => {
-                    'id': r['event_id'],
-                    'task_id': r['task_id'],
-                    'item_id': r['item_id'],
-                    'response': r['response'],
-                    'confidence': r['confidence'],
-                    'at_ms': r['occurred_at_ms'],
-                  })
-              .toList(),
+          events: _toCoreEvents(rows),
         );
-
         if (proj['ok'] != true) {
           throw StateError('Rust 投影失败：${proj['error']}');
         }
 
-        // ---- 本次判分必须来自 evaluated 中本条事件，不靠历史 wrong 推断 ----
+        // 本次判分必须来自 evaluated 中本条事件
         final evaluated = (proj['evaluated'] as List?) ?? const [];
         final mine = evaluated.cast<Map<String, dynamic>?>().firstWhere(
               (e) => e != null && e['event_id'] == eid,
@@ -257,21 +383,26 @@ class QixueAnswerFlow {
         if (mine == null) {
           throw StateError('投影未返回本次事件的判分');
         }
-        correct = mine['correct'] as bool?;
+        final c = mine['correct'];
+        if (c is! bool) {
+          throw StateError('evaluated.correct 非布尔值：$c');
+        }
+        correct = c;
 
         final queue = (proj['queue'] as List?) ?? const [];
         final task = queue.cast<Map<String, dynamic>?>().firstWhere(
               (t) => t != null && t['item_id'] == itemId,
               orElse: () => null,
             );
-        if (task != null) {
-          dueAtMs = task['due_at_ms'] as int?;
-          reason = task['reason'] as String?;
-        }
+        dueAtMs = task?['due_at_ms'] as int?;
+        reason = task?['reason'] as String?;
 
         final wrongList = (proj['wrong'] as List?) ?? const [];
         await store.upsertProjection(txn, {
+          'learner_id': learnerId,
           'item_id': itemId,
+          'item_version': itemVersion,
+          'sandbox': sandbox ? 1 : 0,
           'due_at_ms': dueAtMs,
           'reason': reason,
           'trigger_id': task?['trigger_id'],
@@ -300,20 +431,22 @@ class QixueAnswerFlow {
       );
     }
 
+    // ---------- ③ 只有到这里才允许反馈 ----------
     if (earlyStatus == 'duplicate') {
-      final proj = await store.findProjection(itemId);
       return SubmitOutcome(
         status: 'duplicate',
         allowFeedback: true,
         eventId: eid,
-        payloadHash: verdict.payloadHash,
-        message: '重复提交，已忽略',
-        dueAtMs: proj?['due_at_ms'] as int?,
-        reviewReason: proj?['reason'] as String?,
+        payloadHash: originalPayloadHash,
+        message: '重复提交，已恢复原始反馈',
+        correct: correct,
+        dueAtMs: dueAtMs,
+        reviewReason: reason,
+        currentDueAtMs: currentDueAtMs,
+        currentReviewReason: currentReviewReason,
       );
     }
 
-    // ---------- ③ 只有到这里才允许反馈 ----------
     return SubmitOutcome(
       status: 'committed',
       allowFeedback: true,
@@ -322,8 +455,22 @@ class QixueAnswerFlow {
       correct: correct,
       dueAtMs: dueAtMs,
       reviewReason: reason,
+      currentDueAtMs: dueAtMs,
+      currentReviewReason: reason,
     );
   }
+
+  static List<Map<String, dynamic>> _toCoreEvents(List<Map<String, Object?>> rows) =>
+      rows
+          .map((r) => {
+                'id': r['event_id'],
+                'task_id': r['task_id'],
+                'item_id': r['item_id'],
+                'response': r['response'],
+                'confidence': r['confidence'],
+                'at_ms': r['occurred_at_ms'],
+              })
+          .toList();
 
   static String _makeEventId(String learner, String item, int at) =>
       'qx-$learner-$item-$at';

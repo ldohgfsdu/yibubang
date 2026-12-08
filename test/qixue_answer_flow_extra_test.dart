@@ -11,7 +11,6 @@ import 'package:yibubang/core/qixue/qixue_bridge.dart';
 import 'package:yibubang/core/qixue/qixue_store.dart';
 
 import 'qixue_fake_core.dart';
-import 'qixue_test_schema.dart';
 
 const key = QuestionKeyDto(system: '合成', optionCount: 4, answerIndex: 1);
 
@@ -20,7 +19,7 @@ Future<QixueAnswerFlow> flowWith(QixueCore? core, {Database? reuseDb}) async {
   final db = reuseDb ??
       await databaseFactory.openDatabase(
         inMemoryDatabasePath,
-        options: OpenDatabaseOptions(version: 1, onCreate: createQixueSchema),
+        options: OpenDatabaseOptions(version: QixueStore.schemaVersion, onCreate: QixueStore.createSchema),
       );
   return QixueAnswerFlow(store: QixueStore.forTesting(db), bridge: core);
 }
@@ -109,7 +108,12 @@ void main() {
           .toList(),
     );
     expect(replay['ok'], isTrue);
-    expect((replay['evaluated'] as List).length, 2);
+    final evals = (replay['evaluated'] as List).cast<Map<String, dynamic>>();
+    expect(evals.length, 2, reason: '两条事件都应被 evaluated');
+    expect(evals.map((e) => e['event_id']).toSet(), {'e1', 'e2'});
+    // 投影的 answered 只应含一次 a（首次 practice 才计数）
+    expect((replay['answered'] as List).length, 1);
+    expect(replay['score'], {'correct': 1, 'total': 1});
   });
 
   test('T13a 投影计算失败 → 整笔回滚，事件不落库', () async {
@@ -145,7 +149,7 @@ void main() {
     // 第一次：写入
     var db = await databaseFactory.openDatabase(
       path,
-      options: OpenDatabaseOptions(version: 1, onCreate: createQixueSchema),
+      options: OpenDatabaseOptions(version: QixueStore.schemaVersion, onCreate: QixueStore.createSchema),
     );
     final flow1 = await flowWith(core, reuseDb: db);
     const eid = 'e-restart';
@@ -161,7 +165,7 @@ void main() {
     // 重新打开同一文件（模拟进程重启）
     db = await databaseFactory.openDatabase(
       path,
-      options: OpenDatabaseOptions(version: 1, onCreate: createQixueSchema),
+      options: OpenDatabaseOptions(version: QixueStore.schemaVersion, onCreate: QixueStore.createSchema),
     );
     final flow2 = await flowWith(core, reuseDb: db);
     final retry = await flow2.submit(
@@ -170,6 +174,10 @@ void main() {
     );
     expect(retry.status, 'duplicate');
     expect(retry.allowFeedback, isTrue, reason: '已可靠提交的历史事件可恢复反馈');
+    // 必须恢复原始事件的反馈
+    expect(retry.correct, first.correct, reason: 'correct 与原始一致');
+    expect(retry.payloadHash, first.payloadHash, reason: 'payloadHash 与原始一致');
+    expect(retry.reviewReason, first.reviewReason, reason: '原始任务原因一致');
     expect(await flow2.store.countAttempts(), countAfterFirst,
         reason: '重试不新增事件');
 
@@ -227,7 +235,8 @@ void main() {
     );
     expect(await flow.store.countAttempts(), 2);
     // B 的投影不应受 A 影响：B 答错 → 有复测
-    final projB = await flow.store.findProjection('a');
+    final projB = await flow.store.findProjection(const QixueScope(
+        learnerId: 'B', itemId: 'a', itemVersion: '1', sandbox: true));
     expect(projB, isNotNull);
   });
 
@@ -250,4 +259,153 @@ void main() {
     expect(sandboxRows.length, 1);
     expect(realRows.length, 1);
   });
+
+  _extraScopeTests();
+}
+
+// ---- 追加：隔离范围与非法 verdict 组合 ----
+
+void _extraScopeTests() {
+  test('T19 同题不同版本隔离：v1 与 v2 的投影互不影响', () async {
+    final flow = await flowWith(FakeCore());
+    await flow.submit(
+      learnerId: 'demo', itemId: 'a', itemVersion: '1', response: '1',
+      confidence: Confidence.certain, questionKey: key, occurredAtMs: 1000, eventId: 'e-v1',
+    );
+    await flow.submit(
+      learnerId: 'demo', itemId: 'a', itemVersion: '2', response: '0',
+      confidence: Confidence.unknown, questionKey: key, occurredAtMs: 2000, eventId: 'e-v2',
+    );
+    expect(await flow.store.countAttempts(), 2);
+
+    // v1 答对 certain → 无复测；v2 答错 → 有复测
+    final p1 = await flow.store.findProjection(const QixueScope(
+        learnerId: 'demo', itemId: 'a', itemVersion: '1', sandbox: true));
+    final p2 = await flow.store.findProjection(const QixueScope(
+        learnerId: 'demo', itemId: 'a', itemVersion: '2', sandbox: true));
+    expect(p1, isNotNull);
+    expect(p2, isNotNull);
+    expect(p1!['due_at_ms'], isNull, reason: 'v1 正确+certain 无复测');
+    expect(p2!['due_at_ms'], isNotNull, reason: 'v2 答错应有复测');
+    expect(p1['reason'], isNull);
+    expect(p2['reason'], 'WRONG');
+  });
+
+  test('T20 verdict ok=false 但 outcome=COMMITTED → 拒绝', () async {
+    final flow = await flowWith(_BadVerdictCore(ok: false, outcome: 'COMMITTED'));
+    final r = await flow.submit(
+      learnerId: 'demo', itemId: 'a', itemVersion: '1', response: '1',
+      confidence: Confidence.certain, questionKey: key, occurredAtMs: 1000,
+    );
+    expect(r.status, 'rejected');
+    expect(r.allowFeedback, isFalse);
+    expect(await flow.store.countAttempts(), 0);
+  });
+
+  test('T21 eventId 不匹配 → 拒绝', () async {
+    final flow = await flowWith(_BadVerdictCore(eventIdOverride: 'wrong-id'));
+    final r = await flow.submit(
+      learnerId: 'demo', itemId: 'a', itemVersion: '1', response: '1',
+      confidence: Confidence.certain, questionKey: key, occurredAtMs: 1000,
+    );
+    expect(r.status, 'rejected');
+    expect(await flow.store.countAttempts(), 0);
+  });
+
+  test('T22 COMMITTED 但 payloadHash 为空 → 拒绝', () async {
+    final flow = await flowWith(_BadVerdictCore(emptyHash: true));
+    final r = await flow.submit(
+      learnerId: 'demo', itemId: 'a', itemVersion: '1', response: '1',
+      confidence: Confidence.certain, questionKey: key, occurredAtMs: 1000,
+    );
+    expect(r.status, 'rejected');
+    expect(await flow.store.countAttempts(), 0);
+  });
+
+  test('T23 Core 返回 CONFLICT → 阻断且不写库', () async {
+    final flow = await flowWith(_BadVerdictCore(outcome: 'CONFLICT'));
+    final r = await flow.submit(
+      learnerId: 'demo', itemId: 'a', itemVersion: '1', response: '1',
+      confidence: Confidence.certain, questionKey: key, occurredAtMs: 1000,
+    );
+    expect(r.status, 'conflict');
+    expect(r.allowFeedback, isFalse);
+    expect(await flow.store.countAttempts(), 0);
+  });
+
+  test('T24 Core 返回 DUPLICATE 但库中无事件 → 拒绝', () async {
+    final flow = await flowWith(_BadVerdictCore(outcome: 'DUPLICATE'));
+    final r = await flow.submit(
+      learnerId: 'demo', itemId: 'a', itemVersion: '1', response: '1',
+      confidence: Confidence.certain, questionKey: key, occurredAtMs: 1000,
+    );
+    // verdict DUPLICATE 但事务内查无记录 → 会继续写入新事件（视为新提交）
+    // 若 Core 说重复而库中无，说明状态不一致，必须拒绝
+    expect(r.allowFeedback, isFalse,
+        reason: 'Core 报重复但库中无事件，不得给反馈');
+  });
+
+  test('T25 evaluated.correct 非布尔 → 回滚且无反馈', () async {
+    final flow = await flowWith(_BadVerdictCore(badCorrect: true));
+    final r = await flow.submit(
+      learnerId: 'demo', itemId: 'a', itemVersion: '1', response: '1',
+      confidence: Confidence.certain, questionKey: key, occurredAtMs: 1000,
+    );
+    expect(r.status, 'persist_failed');
+    expect(r.allowFeedback, isFalse);
+    expect(await flow.store.countAttempts(), 0);
+  });
+}
+
+/// 可注入各类非法 verdict 的 Core
+class _BadVerdictCore implements QixueCore {
+  _BadVerdictCore({
+    this.ok = true,
+    this.outcome = 'COMMITTED',
+    this.eventIdOverride,
+    this.emptyHash = false,
+    this.badCorrect = false,
+  });
+
+  final bool ok;
+  final String outcome;
+  final String? eventIdOverride;
+  final bool emptyHash;
+  final bool badCorrect;
+
+  @override
+  Future<QixueVerdict> attemptSubmit(Map<String, dynamic> draft) async {
+    return QixueVerdict(
+      ok: ok,
+      outcome: outcome,
+      eventId: eventIdOverride ?? draft['event_id'] as String,
+      payloadHash: emptyHash ? '' : 'h-${draft['event_id']}',
+    );
+  }
+
+  @override
+  Future<Map<String, dynamic>> project({
+    required List<MapEntry<String, Map<String, dynamic>>> index,
+    required List<Map<String, dynamic>> events,
+  }) async {
+    final last = events.isEmpty ? null : events.last;
+    return {
+      'ok': true,
+      'evaluated': [
+        if (last != null)
+          {
+            'event_id': last['id'],
+            'item_id': last['item_id'],
+            'correct': badCorrect ? 'not-a-bool' : true,
+            'counted': true,
+          }
+      ],
+      'answered': [if (last != null) last['item_id']],
+      'disputed': <String>[],
+      'queue': <Map<String, dynamic>>[],
+      'wrong': <Map<String, dynamic>>[],
+      'score': {'correct': 0, 'total': 0},
+      'scores_by_system': <List<dynamic>>[],
+    };
+  }
 }
