@@ -27,10 +27,24 @@ class QixueSession {
   bool _coreTried = false;
   String? _coreError;
 
+  /// 设置项的内存缓存：null 表示尚未读取。
+  /// 题目页在 build 期间需要同步判断，不能等异步读盘。
+  bool? _selectedCache;
+
+  /// 启动时预热一次（main 调用，不阻塞首帧）
+  Future<void> warmUp() async {
+    _selectedCache = await isSelected();
+  }
+
+  /// 同步读设置。null 表示尚未预热，调用方必须按「可能开启」处理（fail-closed）。
+  bool? get selectedSync => _selectedCache;
+
   /// 当前设置是否选择了奇学
   Future<bool> isSelected() async {
     final prefs = await SharedPreferences.getInstance();
-    return prefs.getString('spaced_algorithm') == engineId;
+    final on = prefs.getString('spaced_algorithm') == engineId;
+    _selectedCache = on;
+    return on;
   }
 
   /// 当前引擎枚举（供设置页显示）

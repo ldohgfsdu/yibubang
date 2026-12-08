@@ -10,7 +10,9 @@ import '../../models/chapter.dart';
 import '../../db/database_helper.dart';
 import '../../db/question_bank_manager.dart';
 import '../../models/question.dart';
+import '../../core/qixue/qixue_answer_codec.dart';
 import '../../core/qixue/qixue_answer_flow.dart';
+import '../../core/qixue/qixue_session.dart';
 import '../../services/ykb_sync_service.dart';
 
 /// 题目详情页状态管理控制器
@@ -597,12 +599,17 @@ class QuestionDetailController extends ChangeNotifier
   /// - 非奇学模式：始终 false（保持原行为）
   /// - 奇学模式：本会话未提交过该题 → true
   bool shouldHideAnswerInQixue(Question q) {
-    if (!_qixueModeActive) return false;
+    // 三态：null=设置尚未确认。未确认时按「奇学可能开启」处理（fail-closed），
+    // 否则父组件首帧会先于子组件异步读设置、把答案提前渲染出来。
+    final active = _qixueModeActive ?? QixueSession.instance.selectedSync;
+    if (active == false) return false;
     return !_qixueCommitted.contains(q.id);
   }
 
-  bool _qixueModeActive = false;
-  bool get qixueModeActive => _qixueModeActive;
+  /// 三态：null 表示设置尚未确认
+  bool? _qixueModeActive;
+  bool get qixueModeActive => _qixueModeActive ?? false;
+  bool get qixueModeKnown => _qixueModeActive != null;
 
   /// 由页面在加载设置后同步
   void setQixueModeActive(bool v) {
@@ -635,9 +642,13 @@ class QuestionDetailController extends ChangeNotifier
     if (!outcome.allowFeedback) return; // 门禁：未持久化一律不写
 
     // 记录原始选择（供解析区展示「你的答案」）
+    // 底层提交用的是索引串（"012"），镜像层必须还原成字母。
+    // 否则解析区会显示 012，且历史正确率统计拿 012 与 "ABC" 比对，必然算成 0%。
+    final optsForDecode = getOptionJson(question).cast<Map<String, dynamic>>();
+    final letters = QixueAnswerCodec.decode(optsForDecode, rawResponse);
     userQuestion.userAnswer = changeLastAnswer(
       userQuestion.userAnswer,
-      rawResponse,
+      letters.isEmpty ? rawResponse : letters,
     );
     // status 直接采用 Core 的权威判定，不在此处重新比对答案
     userQuestion.status = outcome.correct == true ? 1 : 2;

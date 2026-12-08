@@ -1262,25 +1262,9 @@ class DailyReviewService {
     int completedReviewToday = 0,
   }) async {
     final questions = await _loadQuestionsByIds(dueItemIds, plan: plan);
-    final userDb = await _userDbHelper.database;
-    final userQuestions = <String, UserQuestion>{};
-    if (dueItemIds.isNotEmpty) {
-      await ChunkedQueryExecutor.runChunkedVoid<String>(
-        items: dueItemIds,
-        chunkSize: 500,
-        action: (chunk) async {
-          final ph = List.filled(chunk.length, '?').join(',');
-          final rows = await userDb.rawQuery(
-            'SELECT * FROM UserQuestion WHERE id IN ($ph)',
-            chunk,
-          );
-          for (final r in rows) {
-            final uq = UserQuestion.fromMap(r);
-            userQuestions[uq.id] = uq;
-          }
-        },
-      );
-    }
+    // 复用既有作答记录加载：user_data 里这张表叫 Question，不是 UserQuestion。
+    // 手写 SQL 会直接踩到 no such table。
+    final userQuestions = await _loadUserQuestionsByIds(dueItemIds);
 
     final due = <DailyReviewQueueItem>[];
     for (final id in dueItemIds) {

@@ -89,12 +89,13 @@ class _DailyPlanPageState extends State<DailyPlanPage> with WidgetsBindingObserv
           final repo = QixueTaskRepository(flow.store);
           final due = await repo.dueTasks('local');
           final all = await repo.tasksOf('local');
+          final forecast = await repo.dueForecast('local', days: 7);
           if (mounted) {
             setState(() {
               _qixueDueCount = due.length;
               _qixueTotalTasks = all.length;
               _summary = null; // 不复用旧引擎摘要，避免两个任务源
-              _forecast = const {};
+              _forecast = forecast;
               _loading = false;
             });
           }
@@ -209,6 +210,15 @@ class _DailyPlanPageState extends State<DailyPlanPage> with WidgetsBindingObserv
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
+
+    // 设置页切换引擎后本页不会重建：这里按 session 缓存对齐一次。
+    // selectedSync 为 null 表示尚未预热，此时不动，避免误判。
+    final liveEngine = QixueSession.instance.selectedSync;
+    if (liveEngine != null && liveEngine != _qixueMode && !_loading) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && !_loading) _loadData();
+      });
+    }
 
     return Scaffold(
       appBar: AppBar(

@@ -176,3 +176,86 @@ if (widget.controller.shouldHideAnswerInQixue(q)) {
 | `daily_review_service.dart` | 低 | 纯新增方法 |
 
 处置：合并时按 `SYNC_POLICY.md` 第三节，登记过的修改优先保留，未登记的一律 revert。
+
+---
+
+## 七、真机验收发现并修复的缺陷
+
+### F-01 · 答案暴露门禁在首帧与已答题路径失效（U3 阻断，已修）
+
+| 项 | 内容 |
+|---|---|
+| 发现 | G0.4 集成包首次真机运行，直接进入题库已答题，**A/B/C 正确项以绿色高亮、D 为灰色空心圈直接呈现**，且未出现奇学面板 |
+| 复现 | 奇学模式已开启 → 我的课程 → 任意章节 → 点开一道此前答过的选择题 |
+| 根因 1 | `question_options_view.dart` 的 build 中，`isAnswered \|\| isMemoryMode` 分支位于奇学分支**之前**，`status==1/2` 的题永远走 `_buildReadOnlyOptions()`，奇学面板不可达 |
+| 根因 2 | `question_detail_controller._qixueModeActive` 由子组件 `initState` 里的异步 `isSelected()` 设置，而父组件 `question_page_item` 先 build，首帧读到 `false`，`shouldHideAnswerInQixue` 返回 false |
+| 根因 3 | 设置页保存算法后没有刷新 session 内存缓存，刚切换到奇学的用户进入题目页首帧仍按旧值判断 |
+| 修复 1 | `question_options_view.dart`：奇学分支前置到已答/背题判断之前；本会话已提交（`isQixueCommitted`）才允许只读展示；`_qixueMode` 改三态并用 `selectedSync` 初始化 |
+| 修复 2 | `question_detail_controller.dart`：`_qixueModeActive` 改三态，未确认时回落 `QixueSession.selectedSync`，仍为 null 则 fail-closed（隐藏答案） |
+| 修复 3 | `qixue_session.dart`：新增 `_selectedCache` / `selectedSync` / `warmUp()`；`main.dart` 启动时预热 |
+| 修复 4 | `settings_page.dart`：保存算法后 `await QixueSession.instance.isSelected()` 刷新缓存 |
+| 判据 | 重装后同一路径进入，页面不得出现任何正确项标记；出现奇学面板（自信度 + 提交按钮） |
+| 回归风险 | 非奇学用户：`selectedSync` 在 `main()` 已预热，`shouldHideAnswerInQixue` 立即返回 false，行为不变 |
+
+### F-02 · 选择题作答结果写入编码串，污染「你的答案」与历史正确率（U2 阻断，已修）
+
+| 项 | 内容 |
+|---|---|
+| 发现 | 多选题选 A/B/C 提交后，解析区显示「你的答案 **012**」「本人作答1次，对 **0** 次，正确率 **0.00%**」 |
+| 复现 | 奇学模式 → 第二章物质转运 → 多选 A/B/C → 确定 → 直接提交 |
+| 实测证据 | `qixue.db` 事件 `response='012'`，`qx_projection.due_at_ms=NULL, mistakes=0`（Core 判**对**）；`user_data.sqlite` 的 `Question` 行 `user_answer='012', status=1`（status 对、答案脏） |
+| 根因 | `markQixueCommitted` 把 `rawResponse`（索引串 `012`）直接写进 `userQuestion.userAnswer`。上游 `QuestionStatView` 用 `sortString(userAnswer) == sortString(question.answer)` 算历史正确率，`012` 与 `ABC` 永不相等 → 恒显示 0% |
+| 影响面 | 仅展示层（解析区「你的答案」、正确率统计）。**Core 判分与投影不受影响**（实测 status=1、无复测任务） |
+| 修复 | `markQixueCommitted` 内先用 `QixueAnswerCodec.decode(getOptionJson(question), rawResponse)` 还原字母再写 `userAnswer`；decode 失败才回退原始串 |
+| 判据 | 重新提交后：解析区显示「你的答案 ABC」，统计「对1次，正确率100.00%」，`Question.user_answer='ABC'` |
+| 不改 Core | 提交给 Rust 的仍是索引串，跨语言契约不变 |
+
+### F-03 · 每日计划「未来 7 天到期预测」在奇学模式下恒为 0（U5，已修）
+
+| 项 | 内容 |
+|---|---|
+| 发现 | 奇学模式下已有一条明天到期的复测任务，但计划页 7 天预测每天都是 0 |
+| 实测证据 | `qx_projection.SYN001.due_at_ms = 次日 19:03`，计划页「周三」显示 0 |
+| 根因 | `daily_plan_page` 的奇学分支把 `_forecast` 直接赋成 `const {}`，预测卡读的是上游 `SpacedReviewRepository.getDueForecast`（只覆盖 SM-2/FSRS 的 `SpacedReviewItem`） |
+| 修复 | `QixueTaskRepository` 新增 `dueForecast({days, now, sandbox})`，按本地 `yyyy-MM-dd` 分桶，key 与上游一致；奇学分支改用该方法 |
+| 判据 | 有一条次日到期任务时，「周三」应显示 1，且与「任务总数」一致 |
+
+### F-04 · 奇学复测入口崩溃：no such table: UserQuestion（U6 阻断，已修）
+
+| 项 | 内容 |
+|---|---|
+| 发现 | 计划页点「开始奇学复测」弹出「加载今日刷题计划失败：DatabaseException(no such table: UserQuestion)」 |
+| 复现 | 有到期奇学任务 → 每日计划 → 开始奇学复测 |
+| 实测证据 | 报错原文 `SELECT * FROM UserQuestion WHERE id IN (?) args [SYN001]`；`user_data.sqlite` 实际表名为 `Question`（列出 36 张表，无 `UserQuestion`） |
+| 根因 | 我在 `buildQixueDueSession` 里手写了 `SELECT * FROM UserQuestion`，而 `UserQuestion` 只是 Dart 模型名，不是表名。上游正确读法是 `_loadUserQuestionsByIds` → `ChunkedQueryExecutor.queryIn(table: 'Question', column: 'id')` |
+| 影响面 | 奇学复测入口 100% 不可用（所有到期任务都走这条查询） |
+| 修复 | 删除 27 行手写 SQL，改为 `final userQuestions = await _loadUserQuestionsByIds(dueItemIds);` |
+| 规则固化 | 奇学侧禁止手写 `user_data` 查询；一律复用 `DailyReviewService` 既有加载方法，避免表名/列名假设 |
+| 判据 | 点「开始奇学复测」进入复习页并正常展示题目，不出现 DatabaseException |
+
+### F-05 · 复测提交必然失败：Core 只对 practice 事件产出 evaluated（U6 阻断，已修）
+
+| 项 | 内容 |
+|---|---|
+| 发现 | 复习页选 B 点「确定」后，页面顶部报「持久化失败：Bad state: 投影未返回本次事件的判分」 |
+| 复现 | 有到期奇学任务 → 开始奇学复测 → 选答案 → 确定 |
+| 实测证据 | 报错来自 `QixueAnswerFlow` 第 403 行 `throw StateError('投影未返回本次事件的判分')` |
+| 根因（Core） | `project_training` 里 `evaluated.push(...)` 只在 `event.task_id == PRACTICE_TASK` 分支内。复测事件的 task_id 是 `review:v1:<triggerId>`，走 `else` 分支后直接跳到重调度逻辑，**永不进入 evaluated**，Dart 侧按 event_id 找不到本次判分 |
+| 设计澄清 | 「review 不重复计分」是对的（score 只由 practice 新题产生），但「不产出判分结果」是过度收紧：上层需要本次判分的真值来更新镜像与 UI |
+| 修复（Core） | `evaluated.push` 提到 task_id 分支之外统一执行；新增局部 `counted` 标志——practice 新题才为 true，review 与重复 practice 均为 false。score / scores_by_system 的累加条件不变 |
+| 新增测试 | `g04_review_event_yields_evaluated_without_double_counting`、`g04_review_wrong_reschedules_and_reports_evaluation` |
+| 测试结果 | `cargo test` → ledger 8 + projection 19 + ffi 3 = **30 passed**（原 28 + 新增 2） |
+| 新 .so | 511,160 B，`sha256 1c35701795f4aaa46fb0dddd21150ba3c108ea60d930e74ebeaa876095e4c678` |
+| ABI | 未变（`0x0002_0000`），Dart 侧无需改动 |
+| 判据 | 复测提交后无 StateError，解析区显示本次判分，答对时任务从队列消失 |
+
+### 修复涉及文件
+
+| 文件 | 本次 +/− | 性质 |
+|---|---|---|
+| `lib/core/qixue/qixue_session.dart` | +15 / -1 | 内存缓存 + warmUp（新增能力） |
+| `lib/main.dart` | +3 / -0 | 启动预热（新增 1 行调用 + import） |
+| `lib/screens/question_detail/question_detail_controller.dart` | +9 / -3 | 三态门禁 |
+| `lib/screens/question_detail/question_options_view.dart` | +22 / -12 | 奇学分支前置 |
+| `lib/screens/settings_page.dart` | +4 / -0 | 保存后刷新缓存 |
+

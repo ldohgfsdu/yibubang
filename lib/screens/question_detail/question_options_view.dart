@@ -34,13 +34,18 @@ class QuestionOptionsView extends StatefulWidget {
 class _QuestionOptionsViewState extends State<QuestionOptionsView> {
   bool _showAnswer = false;
 
-  /// 当前是否为奇学模式（异步读取设置）
-  bool _qixueMode = false;
-  bool _qixueModeLoaded = false;
+  /// 当前是否为奇学模式。null 表示设置尚未确认。
+  /// 用同步缓存初始化，避免父组件门禁与本题渲染的首帧空档。
+  bool? _qixueMode;
 
   @override
   void initState() {
     super.initState();
+    final cached = QixueSession.instance.selectedSync;
+    if (cached != null) {
+      _qixueMode = cached;
+      widget.controller.setQixueModeActive(cached);
+    }
     _loadQixueMode();
   }
 
@@ -50,7 +55,6 @@ class _QuestionOptionsViewState extends State<QuestionOptionsView> {
     widget.controller.setQixueModeActive(on);
     setState(() {
       _qixueMode = on;
-      _qixueModeLoaded = true;
     });
   }
 
@@ -64,15 +68,17 @@ class _QuestionOptionsViewState extends State<QuestionOptionsView> {
     final isAnswered =
         (widget.userQuestion.status == 1 || widget.userQuestion.status == 2);
     final isMemoryMode = (mode == 3);
+    final isChoice =
+        (widget.question.type == '1' || widget.question.type == '2');
 
-    if (isAnswered || isMemoryMode) {
-      return _buildReadOnlyOptions();
-    }
-
-    // 奇学模式：选择题走 QixueAnswerPanel（提交成功后才揭晓）
-    if (_qixueModeLoaded &&
-        _qixueMode &&
-        (widget.question.type == '1' || widget.question.type == '2')) {
+    // 奇学优先：必须先经 Core 提交才揭晓，已答/背题模式都不能绕过。
+    // 未知（null）按开启处理，宁可先不显示也不能提前暴露答案。
+    final qixue = _qixueMode ?? true;
+    if (qixue && isChoice) {
+      // 本会话已提交成功 → 才允许只读展示
+      if (widget.controller.isQixueCommitted(widget.question.id)) {
+        return _buildReadOnlyOptions();
+      }
       return QixueAnswerPanel(
         question: widget.question,
         learnerId: widget.controller.qixueLearnerId,
@@ -91,6 +97,10 @@ class _QuestionOptionsViewState extends State<QuestionOptionsView> {
           );
         },
       );
+    }
+
+    if (isAnswered || isMemoryMode) {
+      return _buildReadOnlyOptions();
     }
 
     return _buildCheckableOptions(context);

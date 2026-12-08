@@ -9,6 +9,7 @@ import 'package:flutter/cupertino.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/material.dart';
 import 'screens/home_page.dart';
+import 'core/qixue/qixue_session.dart';
 import 'common/app_shapes.dart';
 import 'common/app_strings.dart';
 import 'common/question_wheel_settings.dart';
@@ -93,6 +94,8 @@ Future main() async {
   );
 
   await initSettings();
+  // 预热奇学设置的内存缓存：题目页 build 内需要同步判断是否走答案门禁
+  await QixueSession.instance.warmUp();
   await ReadingLayoutController.instance.load();
   await ShortcutConfig.load();
   await QuestionWheelSettings.instance.load();

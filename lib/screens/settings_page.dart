@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../common/app_strings.dart';
+import '../core/qixue/qixue_session.dart';
 import '../common/platform_adaptive.dart';
 import '../common/github_proxy.dart';
 import '../common/question_wheel_settings.dart';
@@ -1285,6 +1286,9 @@ class _SettingsPageState extends State<SettingsPage> {
     if (selected != null && selected != spacedAlgorithm) {
       setState(() => spacedAlgorithm = selected);
       await _prefs.setString(keySpacedAlgorithm, selected);
+      // 同步 session 内存缓存：题目页首帧据此判断是否走奇学门禁，
+      // 不刷新会让刚切换到奇学的用户先看到一帧答案。
+      await QixueSession.instance.isSelected();
     }
   }
 }

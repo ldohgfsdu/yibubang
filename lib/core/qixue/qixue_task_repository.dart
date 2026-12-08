@@ -79,6 +79,38 @@ class QixueTaskRepository {
     return list.length;
   }
 
+  /// 未来 N 天到期分布（供计划页 7 天预测卡）
+  ///
+  /// key 与上游 `SpacedReviewRepository.getDueForecast` 保持一致：
+  /// 本地时区的 `yyyy-MM-dd`。奇学模式下计划页必须用本方法，
+  /// 否则预测恒为 0，与到期队列不同源。
+  Future<Map<String, int>> dueForecast(
+    String learnerId, {
+    int days = 7,
+    DateTime? now,
+    bool sandbox = true,
+  }) async {
+    final base = (now ?? DateTime.now()).toLocal();
+    final all = await tasksOf(learnerId, sandbox: sandbox);
+
+    String keyOf(DateTime d) =>
+        '${d.year.toString().padLeft(4, '0')}-'
+        '${d.month.toString().padLeft(2, '0')}-'
+        '${d.day.toString().padLeft(2, '0')}';
+
+    final result = <String, int>{};
+    for (int i = 0; i < days; i++) {
+      result[keyOf(DateTime(base.year, base.month, base.day + i))] = 0;
+    }
+    for (final t in all) {
+      final k = keyOf(DateTime.fromMillisecondsSinceEpoch(t.dueAtMs).toLocal());
+      if (result.containsKey(k)) {
+        result[k] = result[k]! + 1;
+      }
+    }
+    return result;
+  }
+
   QixueDueTask _toTask(Map<String, Object?> r) => QixueDueTask(
         learnerId: r['learner_id'] as String,
         itemId: r['item_id'] as String,
