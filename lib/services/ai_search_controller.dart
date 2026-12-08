@@ -4,6 +4,7 @@ import '../db/ai_search_store.dart';
 import '../db/database_helper.dart';
 import '../models/ai_search.dart';
 import 'ai_search_client.dart';
+import 'openai_compatible_client.dart';
 
 class AiSearchController extends ChangeNotifier {
   final AiSearchStore store;
@@ -19,6 +20,10 @@ class AiSearchController extends ChangeNotifier {
   AiModelCatalog? modelCatalog;
   bool modelsLoading = false;
   String? modelError;
+
+  /// 最近一次生成的 token 用量（第三方服务商返回时才填，未返回保持 null，
+  /// 不以估算值代替）
+  Map<String, dynamic>? lastUsage;
   String get selectedModel => gateway is AiModelGateway
       ? (gateway as AiModelGateway).selectedModel
       : 'stable';
@@ -68,7 +73,7 @@ class AiSearchController extends ChangeNotifier {
 
   AiSearchController({AiSearchStore? store, AiSearchGateway? gateway})
     : store = store ?? AiSearchStore(),
-      gateway = gateway ?? AiSearchClient();
+      gateway = gateway ?? AiRouterGateway();
   void _notify() {
     if (!_disposed) notifyListeners();
   }
@@ -77,6 +82,14 @@ class AiSearchController extends ChangeNotifier {
   Future<void> initialize() => _initialization ??= _initialize();
 
   Future<void> _initialize() async {
+    // 先恢复上次选中的模型（内置或第三方），避免首轮请求打到默认模型
+    if (gateway is AiRouterGateway) {
+      try {
+        await (gateway as AiRouterGateway).restoreSelection();
+      } catch (_) {
+        // 恢复失败不影响页面可用性，下次选择会重新写入
+      }
+    }
     try {
       sessions = await store.sessions();
       if (!_disposed && sessions.isNotEmpty) {
@@ -286,6 +299,10 @@ class AiSearchController extends ChangeNotifier {
             break;
           case 'model':
             turn.model = event.data['id'] as String?;
+            break;
+          case 'usage':
+            // 只有服务商真的返回 usage 时才记录；不估算、不编造
+            lastUsage = Map<String, dynamic>.from(event.data);
             break;
           case 'answer':
             // Google returns its full authoritative text/references at the end.

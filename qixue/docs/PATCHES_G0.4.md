@@ -304,3 +304,54 @@ if (widget.controller.shouldHideAnswerInQixue(q)) {
 | `lib/screens/question_detail/question_options_view.dart` | +22 / -12 | 奇学分支前置 |
 | `lib/screens/settings_page.dart` | +4 / -0 | 保存后刷新缓存 |
 
+
+---
+
+# G0.5-A 第三方模型接入（追加登记）
+
+基准不变：上游 `a28e45f`，G0.4 冻结 `fd0cde1`。本节只登记 G0.5 新增与改动。
+
+## 新增文件（3 个，均不影响既有路径）
+
+| 文件 | 行数 | 作用 | 为何不能复用 |
+|---|---|---|---|
+| `lib/services/openai_compatible_client.dart` | ~520 | `CustomAiModel` / `AiModelRegistry` / `OpenAiCompatibleClient` / `AiRouterGateway` | 现有 `AiSearchClient` 只走自有后端；OpenAI-compatible 协议、Key 安全存储、自定义模型注册表均无既有实现 |
+| `lib/widgets/ai_custom_model_dialog.dart` | ~430 | 自定义模型列表 / 新建 / 编辑 / 删除 / 连接测试 | 设置页无第三方模型管理 UI |
+| — | — | — | — |
+
+## 局部扩展（2 个上游文件）
+
+### P-009 · `lib/services/ai_search_controller.dart` — +30 / -2
+
+| 项 | 内容 |
+|---|---|
+| 改动 | ① 默认网关 `AiSearchClient()` → `AiRouterGateway()`（1 行）；② `_initialize` 首步调 `restoreSelection()` 恢复上次选中模型；③ 新增 `lastUsage` 字段并处理 `usage` 事件 |
+| 理由 | 路由只做分发，控制器的会话/流式/保存逻辑零改动 |
+| 回滚 | 三处各自可独立 revert；回到 `AiSearchClient()` 即恢复 G0.4 行为 |
+| 不回退 | `AiRouterGateway` 在第三方失败时把 `error` 事件原样上抛，不重试、不切内置 |
+
+### P-010 · `lib/widgets/ai_search_settings.dart` — +33 / -0
+
+| 项 | 内容 |
+|---|---|
+| 改动 | 在「内置回答模型」标题与模型列表之间插入一行「自定义模型（OpenAI 兼容）+ 管理」；点击打开 `AiCustomModelDialog`，关闭后 `_refresh(force: true)` 刷新列表 |
+| 理由 | 保留原名称、样式、内置模型与默认值，只加一行入口 |
+| 回滚 | 删除该 `Padding` 块与 1 个 import |
+
+## 协议契约
+
+第三方客户端产出与内置后端**完全相同**的事件序列，上层零改动：
+
+```
+phase{message} → model{id} → delta{text} ×N → [usage{...}] → done{}
+失败：error{message,status?}
+```
+
+## 安全约束（实现层面）
+
+| 约束 | 落点 |
+|---|---|
+| API Key 不入日志/普通 prefs/备份 | 只用 `FlutterSecureStorage(encryptedSharedPreferences: true)`；prefs 仅存显示名/Base URL/模型 ID/温度 |
+| 失败不回退 | `AiRouterGateway.search` 按选中模型单向分发 |
+| 不重复请求 | 单次 `search` 只发一次 `send`；`cancel` 关闭连接后不再重发 |
+| 不编造统计 | `quota()` 对第三方返回 `remaining=-1`；`usage` 只在服务商返回时记录 |

@@ -6,6 +6,7 @@ import '../common/platform_adaptive.dart';
 import '../models/ai_search.dart';
 import '../models/ai_search_options.dart';
 import '../services/ai_search_client.dart';
+import '../widgets/ai_custom_model_dialog.dart';
 import 'common/info_card.dart';
 import 'common/styled_tile.dart';
 import 'info_hint_banner.dart';
@@ -146,6 +147,35 @@ class _AiSearchSettingsGroupState extends State<AiSearchSettingsGroup>
                                 child: CircularProgressIndicator(strokeWidth: 2),
                               )
                             : const Icon(Icons.refresh_rounded, size: 18),
+                      ),
+                    ],
+                  ),
+                ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 0, 12, 4),
+                  child: Row(
+                    children: [
+                      Icon(
+                        Icons.tune_rounded,
+                        size: 16,
+                        color: scheme.onSurfaceVariant,
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          '自定义模型（OpenAI 兼容）',
+                          style: theme.textTheme.bodyMedium?.copyWith(
+                            color: scheme.onSurfaceVariant,
+                            fontWeight: FontWeight.w500,
+                          ),
+                        ),
+                      ),
+                      TextButton(
+                        onPressed: () async {
+                          await AiCustomModelDialog.show(context);
+                          await _refresh(force: true);
+                        },
+                        child: const Text('管理'),
                       ),
                     ],
                   ),
