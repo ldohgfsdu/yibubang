@@ -72,6 +72,12 @@ class SubmitOutcome {
   bool get isSuccess => allowFeedback;
 }
 
+/// 事务内中止信号（携带最终状态，避免误报 persist_failed）
+class _AbortTx implements Exception {
+  _AbortTx(this.reason);
+  final String reason;
+}
+
 class QixueAnswerFlow {
   QixueAnswerFlow({required this.store, QixueCore? bridge}) : _bridge = bridge;
 
@@ -153,6 +159,18 @@ class QixueAnswerFlow {
       );
     }
 
+    // 未知或不合法 verdict 一律拒绝，不猜测
+    const known = {'COMMITTED', 'DUPLICATE', 'CONFLICT', 'REJECTED'};
+    if (!known.contains(verdict.outcome)) {
+      return SubmitOutcome(
+        status: 'rejected',
+        allowFeedback: false,
+        eventId: eid,
+        message: 'Core 返回未知 verdict：${verdict.outcome}',
+        draft: draftSnapshot,
+      );
+    }
+
     if (verdict.isRejected) {
       return SubmitOutcome(
         status: 'rejected',
@@ -163,49 +181,33 @@ class QixueAnswerFlow {
       );
     }
 
-    // 幂等：库里已有同 eventId
-    final existing = await store.findAttempt(eid);
-    if (verdict.isDuplicate || existing != null) {
-      if (existing == null) {
-        return SubmitOutcome(
-          status: 'rejected',
-          allowFeedback: false,
-          eventId: eid,
-          message: '幂等状态不一致：FFI 报重复但库中无记录',
-          draft: draftSnapshot,
-        );
-      }
-      final same = existing['response'] == response &&
-          existing['confidence'] == conf &&
-          existing['item_version'] == itemVersion;
-      if (!same) {
-        return SubmitOutcome(
-          status: 'conflict',
-          allowFeedback: false,
-          eventId: eid,
-          message: '同一 eventId 的作答内容不一致，已拒绝覆盖',
-          draft: draftSnapshot,
-        );
-      }
-      // 历史已落库，可以看反馈；判分从投影缓存取
-      final proj = await store.findProjection(itemId);
-      return SubmitOutcome(
-        status: 'duplicate',
-        allowFeedback: true,
-        eventId: eid,
-        payloadHash: existing['payload_hash'] as String?,
-        message: '重复提交，已忽略',
-        dueAtMs: proj?['due_at_ms'] as int?,
-        reviewReason: proj?['reason'] as String?,
-      );
-    }
-
     // ---------- ② 事务：写事件 → 重投影 → 写投影 ----------
     int? dueAtMs;
     String? reason;
     bool? correct;
+    String? earlyStatus; // duplicate / conflict（事务内判定）
     try {
       await store.db.transaction((txn) async {
+        // ---- 事务内最终幂等裁决：比较完整规范化内容 ----
+        final same = await txn.query('qx_attempt',
+            where: 'event_id = ?', whereArgs: [eid], limit: 1);
+        if (same.isNotEmpty) {
+          final row = same.first;
+          final identical = row['learner_id'] == learnerId &&
+              row['task_id'] == taskId &&
+              row['item_id'] == itemId &&
+              row['item_version'] == itemVersion &&
+              row['response'] == response &&
+              row['confidence'] == conf &&
+              row['occurred_at_ms'] == at &&
+              row['sandbox'] == (sandbox ? 1 : 0);
+          earlyStatus = identical ? 'duplicate' : 'conflict';
+          if (!identical) {
+            throw _AbortTx('conflict');
+          }
+          return; // duplicate：不写库、不重投影
+        }
+
         await store.insertAttempt(txn, {
           'event_id': eid,
           'learner_id': learnerId,
@@ -220,14 +222,16 @@ class QixueAnswerFlow {
           'committed_at_ms': DateTime.now().millisecondsSinceEpoch,
         });
 
-        // 读全量事件（事务内可见刚写入的记录）
-        final rows = await txn.query('qx_attempt', orderBy: 'occurred_at_ms ASC, event_id ASC');
+        // ---- 事件集按学习者 / 题目 / 版本 / sandbox 过滤 ----
+        final rows = await txn.query(
+          'qx_attempt',
+          where: 'learner_id = ? AND item_id = ? AND item_version = ? AND sandbox = ?',
+          whereArgs: [learnerId, itemId, itemVersion, sandbox ? 1 : 0],
+          orderBy: 'occurred_at_ms ASC, event_id ASC',
+        );
 
-        // 调 Rust 重投影
         final proj = await b.project(
-          index: [
-            MapEntry(itemId, questionKey.toJson()),
-          ],
+          index: [MapEntry(itemId, questionKey.toJson())],
           events: rows
               .map((r) => {
                     'id': r['event_id'],
@@ -244,12 +248,17 @@ class QixueAnswerFlow {
           throw StateError('Rust 投影失败：${proj['error']}');
         }
 
-        // 判分：本题最近一次 practice 事件是否计入 score
-        final wrongList = (proj['wrong'] as List?) ?? const [];
-        final isWrong = wrongList.any((w) => w['item_id'] == itemId);
-        correct = !isWrong;
+        // ---- 本次判分必须来自 evaluated 中本条事件，不靠历史 wrong 推断 ----
+        final evaluated = (proj['evaluated'] as List?) ?? const [];
+        final mine = evaluated.cast<Map<String, dynamic>?>().firstWhere(
+              (e) => e != null && e['event_id'] == eid,
+              orElse: () => null,
+            );
+        if (mine == null) {
+          throw StateError('投影未返回本次事件的判分');
+        }
+        correct = mine['correct'] as bool?;
 
-        // 复测任务：投影里本题的 queue 条目
         final queue = (proj['queue'] as List?) ?? const [];
         final task = queue.cast<Map<String, dynamic>?>().firstWhere(
               (t) => t != null && t['item_id'] == itemId,
@@ -260,6 +269,7 @@ class QixueAnswerFlow {
           reason = task['reason'] as String?;
         }
 
+        final wrongList = (proj['wrong'] as List?) ?? const [];
         await store.upsertProjection(txn, {
           'item_id': itemId,
           'due_at_ms': dueAtMs,
@@ -270,14 +280,36 @@ class QixueAnswerFlow {
         });
         await store.setMeta(txn, 'last_event_id', eid);
       });
+    } on _AbortTx catch (e) {
+      return SubmitOutcome(
+        status: e.reason,
+        allowFeedback: false,
+        eventId: eid,
+        message: e.reason == 'conflict'
+            ? '同一 eventId 的作答内容不一致，已拒绝覆盖'
+            : '事务中止：${e.reason}',
+        draft: draftSnapshot,
+      );
     } catch (e) {
-      // 事务失败：回滚，不产生任何成功状态
       return SubmitOutcome(
         status: 'persist_failed',
         allowFeedback: false,
         eventId: eid,
         message: '持久化失败：$e',
         draft: draftSnapshot,
+      );
+    }
+
+    if (earlyStatus == 'duplicate') {
+      final proj = await store.findProjection(itemId);
+      return SubmitOutcome(
+        status: 'duplicate',
+        allowFeedback: true,
+        eventId: eid,
+        payloadHash: verdict.payloadHash,
+        message: '重复提交，已忽略',
+        dueAtMs: proj?['due_at_ms'] as int?,
+        reviewReason: proj?['reason'] as String?,
       );
     }
 

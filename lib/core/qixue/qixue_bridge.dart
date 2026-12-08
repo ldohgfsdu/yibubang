@@ -90,22 +90,41 @@ class QixueBridge implements QixueCore {
   }
 
   // 静态顶层函数，供 Isolate 调用（不能捕获 this）
+  /// 调用 FFI 并保证资源释放。
+  ///
+  /// 所有权约定：
+  ///   - 入参 buf 由 Dart malloc 分配，Dart 负责 free
+  ///   - 返回值 res 由 Rust CString 分配，必须交回 qx_free
+  /// 任一环节抛异常都必须释放已分配资源，因此用 try/finally 包裹。
   static String _call(
     Pointer<Uint8> Function(Pointer<Uint8>) fn,
     void Function(Pointer<Uint8>) freeFn,
     String input,
   ) {
     final bytes = utf8.encode(input);
-    final buf = _Malloc.allocate<Uint8>(bytes.length + 1);
-    for (var i = 0; i < bytes.length; i++) {
-      buf[i] = bytes[i];
+    Pointer<Uint8>? buf;
+    Pointer<Uint8>? res;
+    try {
+      buf = _Malloc.allocate<Uint8>(bytes.length + 1);
+      for (var i = 0; i < bytes.length; i++) {
+        buf[i] = bytes[i];
+      }
+      buf[bytes.length] = 0;
+      res = fn(buf);
+      return _readCString(res);
+    } finally {
+      // 先释放 Rust 侧返回串，再释放入参缓冲
+      if (res != null) {
+        try {
+          freeFn(res);
+        } catch (_) {
+          // 释放失败不掩盖原始异常
+        }
+      }
+      if (buf != null) {
+        _Malloc.free(buf);
+      }
     }
-    buf[bytes.length] = 0;
-    final res = fn(buf);
-    final out = _readCString(res);
-    freeFn(res);
-    _Malloc.free(buf);
-    return out;
   }
 
   static String _readCString(Pointer<Uint8> p) {
