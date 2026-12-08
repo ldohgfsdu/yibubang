@@ -82,3 +82,7 @@ yibubang-web/
 # qixue stage0
 /artifacts/
 /.ci-out/
+# qixue: 构建产物与审计包不入库
+*.apk
+*.aab
+G0_AUDIT_PACK_*.tar.gz
