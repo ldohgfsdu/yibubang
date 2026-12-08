@@ -599,10 +599,12 @@ class QuestionDetailController extends ChangeNotifier
   /// - 非奇学模式：始终 false（保持原行为）
   /// - 奇学模式：本会话未提交过该题 → true
   bool shouldHideAnswerInQixue(Question q) {
-    // 三态：null=设置尚未确认。未确认时按「奇学可能开启」处理（fail-closed），
-    // 否则父组件首帧会先于子组件异步读设置、把答案提前渲染出来。
-    final active = _qixueModeActive ?? QixueSession.instance.selectedSync;
-    if (active == false) return false;
+    // 只有确认处于奇学模式时才拦截。
+    // 未确认（设置未读、预热失败、测试环境）一律按非奇学处理：
+    // fail-closed 会把全站题目变成「未答视图」，代价远大于首帧风险；
+    // 正常启动路径由 main() 的 warmUp 在首帧前完成预热。
+    final active = _qixueModeActive ?? QixueSession.instance.selectedSync ?? false;
+    if (!active) return false;
     return !_qixueCommitted.contains(q.id);
   }
 
