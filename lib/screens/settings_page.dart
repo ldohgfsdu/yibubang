@@ -780,9 +780,11 @@ class _SettingsPageState extends State<SettingsPage> {
               IconTile(
                 icon: Icons.psychology_outlined,
                 label: '记忆复习调度算法',
-                value: spacedAlgorithm == 'fsrs_lite'
-                    ? '轻量化 FSRS (DSR)'
-                    : '经典 SM-2',
+                value: switch (spacedAlgorithm) {
+                  'fsrs_lite' => '轻量化 FSRS (DSR)',
+                  'qixue' => '奇学',
+                  _ => '经典 SM-2',
+                },
                 trailing: const Icon(Icons.chevron_right),
                 onTap: _showSpacedAlgorithmDialog,
               ),
@@ -1234,6 +1236,21 @@ class _SettingsPageState extends State<SettingsPage> {
                         '现代科学记忆模型，基于记忆稳定性与难度双维度推演，杜绝遗忘陷阱，复习效率更优。',
                       ),
                       value: 'fsrs_lite',
+                      // ignore: deprecated_member_use
+                      groupValue: current,
+                      // ignore: deprecated_member_use
+                      onChanged: (val) {
+                        if (val != null) setDialogState(() => current = val);
+                      },
+                    ),
+                    const Divider(),
+                    // ignore: deprecated_member_use
+                    RadioListTile<String>(
+                      title: const Text('奇学'),
+                      subtitle: const Text(
+                        '题级证据驱动：作答经独立 Core 裁决并持久化后，才生成 24 小时原题复测任务。',
+                      ),
+                      value: 'qixue',
                       // ignore: deprecated_member_use
                       groupValue: current,
                       // ignore: deprecated_member_use

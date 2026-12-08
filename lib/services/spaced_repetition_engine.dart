@@ -8,7 +8,10 @@ enum SpacedAlgorithmType {
   sm2,
 
   /// 轻量化 FSRS 算法（基于 DSR 记忆稳定性与可提取性模型，通用神经记忆权重）
-  fsrsLite;
+  fsrsLite,
+
+  /// 奇学（由独立 Rust Core 裁决，本引擎不参与其业务规则）
+  qixue;
 
   String get label {
     switch (this) {
@@ -16,6 +19,8 @@ enum SpacedAlgorithmType {
         return '经典 SM-2 算法';
       case SpacedAlgorithmType.fsrsLite:
         return '轻量化记忆调度 (实验)';
+      case SpacedAlgorithmType.qixue:
+        return '奇学';
     }
   }
 
@@ -25,6 +30,8 @@ enum SpacedAlgorithmType {
         return 'SuperMemo 经典启发式算法，计算极快、规律稳定，根据难度因子(EF)动态拉伸间隔。';
       case SpacedAlgorithmType.fsrsLite:
         return '实验性启发式调度，使用间隔与难度估算；尚未完成真实留存率验证。';
+      case SpacedAlgorithmType.qixue:
+        return '题级证据驱动：作答经独立 Core 裁决并持久化后，才生成 24 小时原题复测任务。';
     }
   }
 
@@ -32,8 +39,15 @@ enum SpacedAlgorithmType {
     if (val == 'fsrs_lite' || val == 'fsrs') {
       return SpacedAlgorithmType.fsrsLite;
     }
+    if (val == 'qixue') {
+      return SpacedAlgorithmType.qixue;
+    }
     return SpacedAlgorithmType.sm2;
   }
+
+  /// 是否由本引擎负责调度。
+  /// 奇学的规则在 Rust Core，本引擎只作为设置项存在，不参与其判定。
+  bool get handledByThisEngine => this != SpacedAlgorithmType.qixue;
 }
 
 /// 间隔重复记忆曲线调度引擎（支持 SM-2 与 轻量化 FSRS 自由切换）
@@ -112,6 +126,11 @@ class SpacedRepetitionEngine {
     required ReviewRating rating,
     DateTime? now,
   }) {
+    // 奇学模式不应调用本方法：其调度由 Rust Core 产出，Dart 侧不重复判定。
+    // 若被误调用，直接返回原状态，避免污染奇学权威数据。
+    if (algorithmType == SpacedAlgorithmType.qixue) {
+      return item;
+    }
     final previous = item.extra?['algorithm'];
     final current = algorithmType == SpacedAlgorithmType.fsrsLite
         ? 'fsrs_lite_v2'

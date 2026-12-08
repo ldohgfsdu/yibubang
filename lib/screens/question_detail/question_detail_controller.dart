@@ -557,6 +557,40 @@ class QuestionDetailController extends ChangeNotifier
     return true;
   }
 
+  /// 奇学模式：Core 已判定并持久化成功后，标记本题为已作答并记录答案。
+  ///
+  /// 调用前提：QixueAnswerFlow.submit 返回 allowFeedback == true。
+  /// 本方法不重复判分（判分在 Rust Core），只把结果落到既有 user_data 结构，
+  /// 以便原解析/统计/复习入口正常工作。
+  void markQixueCommitted(
+    Question question,
+    UserQuestion userQuestion,
+    int index,
+    VoidCallback? onStateChanged,
+  ) {
+    if (isSaving) return;
+    final String lastAnswer = getLastAnswer(userQuestion.userAnswer);
+    final String correctAns = question.answer ?? '';
+    final bool correct = correctAns.isNotEmpty &&
+        sortString(lastAnswer) == sortString(correctAns);
+
+    userQuestion.status = correct ? 1 : 2;
+    final int elapsedMs = _answerWatch.elapsedMilliseconds;
+    trackLocalWrite(
+      updateQuestion(
+        userQuestion,
+        question,
+        durationMs: elapsedMs,
+        bankId: bankId,
+        chapter: chapter,
+      ),
+      context: null,
+      rollback: () {},
+    );
+    userQuestions[index].status = userQuestion.status;
+    onStateChanged?.call();
+  }
+
   /// 通过快捷键提交当前多选题答案（对应页面上的「提交」按钮）。
   bool submitCurrentAnswer(BuildContext context) {
     final int index = _currentPage;

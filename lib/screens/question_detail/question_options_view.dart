@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 
+import '../../core/qixue/qixue_answer_panel.dart';
+import '../../core/qixue/qixue_session.dart';
 import '../../models/question.dart';
 import 'question_detail_controller.dart';
 
@@ -32,6 +34,25 @@ class QuestionOptionsView extends StatefulWidget {
 class _QuestionOptionsViewState extends State<QuestionOptionsView> {
   bool _showAnswer = false;
 
+  /// 当前是否为奇学模式（异步读取设置）
+  bool _qixueMode = false;
+  bool _qixueModeLoaded = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadQixueMode();
+  }
+
+  Future<void> _loadQixueMode() async {
+    final on = await QixueSession.instance.isSelected();
+    if (!mounted) return;
+    setState(() {
+      _qixueMode = on;
+      _qixueModeLoaded = true;
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
     if (widget.question.isSubjective) {
@@ -45,6 +66,25 @@ class _QuestionOptionsViewState extends State<QuestionOptionsView> {
 
     if (isAnswered || isMemoryMode) {
       return _buildReadOnlyOptions();
+    }
+
+    // 奇学模式：选择题走 QixueAnswerPanel（提交成功后才揭晓）
+    if (_qixueModeLoaded &&
+        _qixueMode &&
+        (widget.question.type == '1' || widget.question.type == '2')) {
+      return QixueAnswerPanel(
+        question: widget.question,
+        learnerId: 'local',
+        onCommitted: () {
+          // 提交成功后才允许父组件揭晓答案
+          widget.controller.markQixueCommitted(
+            widget.question,
+            widget.userQuestion,
+            widget.index,
+            widget.onStateChanged,
+          );
+        },
+      );
     }
 
     return _buildCheckableOptions(context);
