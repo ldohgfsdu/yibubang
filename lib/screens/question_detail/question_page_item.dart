@@ -76,6 +76,12 @@ class _QuestionPageItemState extends State<QuestionPageItem> {
 
     // 正常题目展示（包含已斩但用户主动点击“显示题目内容”时）
     Widget content;
+
+    // 奇学门禁：未完成奇学提交前，禁止任何答案/解析暴露（含背题模式与已答题）
+    if (widget.controller.shouldHideAnswerInQixue(q)) {
+      return _buildUnansweredView(context);
+    }
+
     // 背题模式：直接展示答案与解析
     if (mode == 3) {
       content = QuestionExplainView(

@@ -294,8 +294,21 @@ class _DailyReviewPageState extends State<DailyReviewPage> {
     final q = item?.question;
     if (item == null || q == null || _qixueBusy) return;
 
-    final keys = _selectedOptions.toList()..sort();
-    final response = keys.isNotEmpty ? keys.join() : (_selectedOption ?? '');
+    // 编码为索引串（与 Core parse_index_set 一致）："A","C","D" → "023"
+    final opts0 = QuestionDetailController.getOptionJson(q);
+    int idxOf(String key) {
+      final k = key.toUpperCase();
+      for (var i = 0; i < opts0.length; i++) {
+        if ((opts0[i]['key'] as String? ?? '').toUpperCase() == k) return i;
+      }
+      return -1;
+    }
+
+    final picked = _selectedOptions.isNotEmpty
+        ? (_selectedOptions.toList()..sort())
+        : [if (_selectedOption != null) _selectedOption!];
+    final idxList = picked.map(idxOf).where((i) => i >= 0).toList()..sort();
+    final response = idxList.join();
     if (response.isEmpty) {
       setState(() => _qixueError = '请先选择答案');
       return;

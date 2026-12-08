@@ -85,13 +85,23 @@ class _QixueAnswerPanelState extends State<QixueAnswerPanel> {
     return (cid == null || cid.isEmpty) ? '未分类' : cid;
   }
 
-  /// 答案编码：与 Core QuestionKey.grade 对齐
-  ///   - 单选：单个选项 key（"1"）
-  ///   - 多选：选中 key 升序拼接（"13"）。Core 内部会再排序去重，
-  ///     因此拼接顺序不影响判分；判据是集合完全相等。
+  /// 选项 key（"A"）→ 选项索引（0）
+  int _indexOfKey(String key) {
+    final k = key.toUpperCase();
+    for (var i = 0; i < _opts.length; i++) {
+      if ((_opts[i]['key'] as String? ?? '').toUpperCase() == k) return i;
+    }
+    return -1;
+  }
+
+  /// 答案编码：必须与 Core QuestionKey.grade 的解析格式一致
+  ///   - Core 用 parse_index_set()，只接受数字字符，按索引比对
+  ///   - 单选："A" → "0"
+  ///   - 多选："A","C","D" → "023"（索引升序）
+  /// 传原始 key（"ACD"）会让 Core 解析失败返回 None，导致事件被跳过。
   String get _encodedResponse {
-    final keys = _selected.toList()..sort();
-    return keys.join();
+    final idx = _selected.map(_indexOfKey).where((i) => i >= 0).toList()..sort();
+    return idx.join();
   }
 
   void _toggle(String key) {

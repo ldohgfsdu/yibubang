@@ -1,11 +1,15 @@
 import 'package:flutter/material.dart';
 
+import '../common/adaptive_route.dart';
 import '../common/app_shapes.dart';
 import '../common/platform_adaptive.dart';
 import '../models/daily_review_session.dart';
 import '../repositories/question_search_repository.dart';
 import '../repositories/spaced_review_repository.dart';
+import '../core/qixue/qixue_session.dart';
+import '../core/qixue/qixue_task_repository.dart';
 import '../services/daily_review_service.dart';
+import 'daily_review_page.dart';
 import '../widgets/daily_retention_analytics_dialog.dart';
 import '../widgets/daily_review_card.dart';
 import '../widgets/daily_review_plan_dialog.dart';
@@ -34,6 +38,11 @@ class _DailyPlanPageState extends State<DailyPlanPage> with WidgetsBindingObserv
 
   bool _loading = true;
   DailyReviewSummary? _summary;
+
+  /// 奇学模式（G0.4）：到期数量必须来自 qixue.db，与复习队列同源
+  bool _qixueMode = false;
+  int _qixueDueCount = 0;
+  int _qixueTotalTasks = 0;
   Map<String, int> _forecast = {};
   String _lastLoadedDay = '';
 
@@ -72,6 +81,38 @@ class _DailyPlanPageState extends State<DailyPlanPage> with WidgetsBindingObserv
   Future<void> _loadData() async {
     setState(() => _loading = true);
     try {
+      // ---- 奇学模式：到期数量与复习队列同源（均来自 qixue.db）----
+      _qixueMode = await QixueSession.instance.isSelected();
+      if (_qixueMode) {
+        final flow = await QixueSession.instance.ensureReady();
+        if (flow != null) {
+          final repo = QixueTaskRepository(flow.store);
+          final due = await repo.dueTasks('local');
+          final all = await repo.tasksOf('local');
+          if (mounted) {
+            setState(() {
+              _qixueDueCount = due.length;
+              _qixueTotalTasks = all.length;
+              _summary = null; // 不复用旧引擎摘要，避免两个任务源
+              _forecast = const {};
+              _loading = false;
+            });
+          }
+          return;
+        }
+        // Core 不可用：明确报错，不回退旧引擎
+        if (mounted) {
+          setState(() {
+            _qixueDueCount = 0;
+            _qixueTotalTasks = 0;
+            _summary = null;
+            _forecast = const {};
+            _loading = false;
+          });
+        }
+        return;
+      }
+
       final summary = await _service.getTodaySummary();
       final forecast = await _repo.getDueForecast(days: 7);
       if (mounted) {
@@ -84,6 +125,77 @@ class _DailyPlanPageState extends State<DailyPlanPage> with WidgetsBindingObserv
     } catch (_) {
       if (mounted) setState(() => _loading = false);
     }
+  }
+
+  /// 奇学任务卡：到期数量来自 qixue.db，与复习队列同源
+  Widget _buildQixuePlanCard(
+    BuildContext context,
+    ThemeData theme,
+    ColorScheme scheme,
+  ) {
+    final hasDue = _qixueDueCount > 0;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+      child: Card(
+        elevation: 0,
+        color: scheme.surfaceContainerHighest,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(16),
+        ),
+        child: Padding(
+          padding: const EdgeInsets.all(16),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Icon(Icons.psychology_alt_rounded, color: scheme.primary),
+                  const SizedBox(width: 8),
+                  Text(
+                    '奇学复习',
+                    style: theme.textTheme.titleMedium?.copyWith(
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              Text(
+                hasDue
+                    ? '到期复测 $_qixueDueCount 题'
+                    : '暂无到期复测任务',
+                style: theme.textTheme.bodyMedium,
+              ),
+              const SizedBox(height: 4),
+              Text(
+                '任务总数 $_qixueTotalTasks · 由奇学 Core 调度',
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: scheme.onSurfaceVariant,
+                ),
+              ),
+              const SizedBox(height: 12),
+              SizedBox(
+                width: double.infinity,
+                child: FilledButton.icon(
+                  onPressed: hasDue ? _startQixueSession : null,
+                  icon: const Icon(Icons.play_arrow_rounded),
+                  label: Text(hasDue ? '开始奇学复测' : '暂无任务'),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// 打开复习页（奇学模式走同一入口，队列由 qixue.db 提供）
+  Future<void> _startQixueSession() async {
+    await Navigator.push<bool>(
+      context,
+      adaptivePageRoute(builder: (_) => const DailyReviewPage()),
+    );
+    await _loadData();
   }
 
   Future<void> _openPlanSettings() async {
@@ -118,10 +230,13 @@ class _DailyPlanPageState extends State<DailyPlanPage> with WidgetsBindingObserv
                 padding: const EdgeInsets.only(bottom: 32),
                 children: [
                   // 1. 顶部打卡核心操作卡片
-                  DailyReviewCard(
-                    service: _service,
-                    onSessionCompleted: _loadData,
-                  ),
+                  if (_qixueMode)
+                    _buildQixuePlanCard(context, theme, scheme)
+                  else
+                    DailyReviewCard(
+                      service: _service,
+                      onSessionCompleted: _loadData,
+                    ),
 
                   // 2. 抽题来源与覆盖范围摘要条
                   if (_summary != null)
