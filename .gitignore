@@ -54,7 +54,7 @@ app.*.map.json
 # firebase
 .idea/
 .firebase/
-pubspec.lock
+# pubspec.lock 由奇学跟踪（见 qixue/docs/BASELINE.md 依赖基线）
 .metadata
 .cxx/
 

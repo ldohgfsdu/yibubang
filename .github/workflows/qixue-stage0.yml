@@ -77,7 +77,7 @@ jobs:
           restore-keys: pub-${{ runner.os }}-${{ env.FLUTTER_VERSION }}-
 
       - name: pub get
-        run: flutter pub get
+        run: flutter pub get --enforce-lockfile
 
       - name: analyze
         run: |
@@ -123,7 +123,7 @@ jobs:
           yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses >/dev/null || true
           $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "ndk;${NDK_VERSION}" >/dev/null
 
-      - run: flutter pub get
+      - run: flutter pub get --enforce-lockfile
 
       - name: build release apk (arm64)
         run: |
@@ -183,7 +183,7 @@ jobs:
           yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses >/dev/null || true
           $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "ndk;${NDK_VERSION}" >/dev/null
 
-      - run: flutter pub get
+      - run: flutter pub get --enforce-lockfile
 
       - name: build release apk (arm64)
         run: |

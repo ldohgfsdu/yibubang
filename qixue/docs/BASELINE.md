@@ -40,8 +40,8 @@
 | Dart SDK | 3.12.2 | |
 | JDK | Temurin 17.0.21.1+2 | CI 指定 `java-version: '17'` / `distribution: 'temurin'` |
 | Gradle | 9.5.0-all | `android/gradle/wrapper/gradle-wrapper.properties` |
-| AGP | 8.11.1 | |
-| Kotlin | 2.2.20 | |
+| AGP | **9.1.1** | `android/settings.gradle:21`（文档里写的 8.11.1 是旧记录，已修正） |
+| Kotlin | 2.2.20 | `android/settings.gradle:22`（构建日志里出现的 2.3.20 是 Flutter Gradle 插件自带的 kotlin-build-tools，非项目版本） |
 | compileSdk / targetSdk | 36 / 36 | |
 | minSdk | 24 | |
 | NDK | 28.2.13676358 | |
@@ -82,3 +82,34 @@
 2. 与上一基线的差异（文件增删、依赖变化、schema 版本变化）
 3. 工具链是否变动
 4. 该基线下 PATCHES.md 是否全部需要 rebase
+
+---
+
+## 构建产物标记规则
+
+本机（ARM64 + QEMU）产出的 APK **必须**标注为：
+
+```
+上游源码 + 冻结候选依赖 + QEMU 兼容环境构建
+```
+
+不得宣称与上游官方发布包一致。原因：
+
+| 维度 | 上游官方包 | 本机构建 |
+|---|---|---|
+| 源码 | `a28e45f` | 同 |
+| 依赖 | 作者构建时解析（未提交 lock） | 本地 `pub get` 解析，lock sha256 `a24c95c5…` |
+| 构建机 | GitHub Actions ubuntu x86_64 | Debian 13 aarch64 + qemu-x86_64 |
+| 工具链 | 当时 stable | 钉死 Flutter 3.44.6 |
+| 签名 | Yibubang Team（50 年） | Android Debug |
+| 包名 | `com.melonhu.yibubang` | 归档版同；真机验收版为 `com.melonhu.yibubang.g0proof` |
+
+真机验收版改包名的原因：设备上已有 `com.melonhu.yibubang`（含已下载题库）
+与 `com.m1racle.study`（奇学正式包），禁止覆盖或影响其数据。
+
+## 已知产物
+
+| 文件 | 包名 | 用途 | sha256 |
+|---|---|---|---|
+| `artifacts/g0.1/yibubang-upstream-53676fe-arm64.apk` | `com.melonhu.yibubang` | 归档，与上游同包名 | `24862ad9…` |
+| `artifacts/g0.1/yibubang-g0proof-53676fe-arm64.apk` | `com.melonhu.yibubang.g0proof` | 真机验收 | 见 SHA256SUMS |

@@ -95,6 +95,23 @@ CI 侧 `ubuntu-24.04` 镜像自带，无需额外安装。
 此问题会让「测试全绿」的判据在本地环境失效，**CI 的测试结果才是准的**。
 本地复跑必须确认 `libsqlite3.so` 存在。
 
+### 后续实测（2026-12-07）
+
+装上 `libsqlite3-0 libsqlite3-dev` 后重跑，**仍然 262 失败**，报错退化为：
+
+```
+LateInitializationError: Local 'db' has not been initialized.
+flutter_tester: undefined symbol: sqlite3_initialize
+No asset with id 'package:sqlite3/src/ffi/libsqlite3.g.dart' found.
+```
+
+根因升级为：`sqlite3` 包走 **Dart native assets** 机制加载，
+而本机 `flutter_tester` 是 `linux-arm64` 产物、`dart` 是 x86_64（走 qemu），
+混合架构下 native asset 解析失败，且 dlopen 回退也拿不到符号。
+
+**判定：这是本地 ARM64 + QEMU 环境的特有问题，不是上游代码缺陷。**
+以 GitHub Actions（ubuntu-24.04 / x86_64 纯血）的 `flutter test` 结果为准。
+
 ---
 
 ## ISSUE-003 · ARM64 宿主无法原生运行上游 x86_64 工具链
