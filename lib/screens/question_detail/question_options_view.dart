@@ -41,11 +41,10 @@ class _QuestionOptionsViewState extends State<QuestionOptionsView> {
   @override
   void initState() {
     super.initState();
-    final cached = QixueSession.instance.selectedSync;
-    if (cached != null) {
-      _qixueMode = cached;
-      widget.controller.setQixueModeActive(cached);
-    }
+    // 只读缓存，不在这里通知 controller：initState 处于 build 期间，
+    // notifyListeners 会触发「setState() called during build」断言。
+    // controller 的同步由下面的异步加载负责。
+    _qixueMode = QixueSession.instance.selectedSync;
     _loadQixueMode();
   }
 
