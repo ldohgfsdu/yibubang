@@ -86,3 +86,6 @@ yibubang-web/
 *.apk
 *.aab
 G0_AUDIT_PACK_*.tar.gz
+
+# qixue: 真实 Core 的预编译产物不入公开仓库
+android/app/src/main/jniLibs/**/*.so
