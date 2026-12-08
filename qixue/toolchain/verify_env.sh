@@ -3,8 +3,9 @@
 # 用法：bash toolchain/verify_env.sh [输出文件]
 set -uo pipefail
 
-T=/workspace/qixue-lab/toolchain
-OUT=${1:-/workspace/qixue-lab/logs/env_actual.md}
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+T="${QIXUE_TOOLCHAIN:-$SCRIPT_DIR}"
+OUT=${1:-$T/../logs/env_actual.md}
 
 export JAVA_HOME="$T/jdk"
 export PATH="$T/flutter/bin:$JAVA_HOME/bin:/root/.cargo/bin:$PATH"
@@ -60,7 +61,7 @@ ND=$(ls "$ANDROID_HOME/ndk" 2>/dev/null | tr '\n' ' ')
 chk "NDK" "28.2.13676358" "$ND"
 
 # Gradle（wrapper 声明值）
-GR=$(grep distributionUrl /workspace/qixue-lab/src/yibubang/android/gradle/wrapper/gradle-wrapper.properties 2>/dev/null | sed 's/.*gradle-\(.*\)-all.zip/\1/')
+GR=$(grep distributionUrl $QIXUE_SRC/android/gradle/wrapper/gradle-wrapper.properties 2>/dev/null | sed 's/.*gradle-\(.*\)-all.zip/\1/')
 chk "Gradle (wrapper)" "9.5.0" "$GR"
 # Gradle 实际运行版本（需要先跑过一次构建）
 if [ -d "$GRADLE_USER_HOME/wrapper/dists" ]; then
@@ -83,10 +84,10 @@ echo '## 依赖锁文件'
 echo
 echo '| 文件 | sha256 | 大小 |'
 echo '|---|---|---|'
-for f in /workspace/qixue-lab/src/yibubang/pubspec.lock \
-         /workspace/qixue-lab/src/yibubang/package-lock.json \
-         /workspace/qixue-lab/src/yibubang/backend/package-lock.json \
-         /workspace/qixue-lab/src/rust-probe/Cargo.lock ; do
+for f in $QIXUE_SRC/pubspec.lock \
+         $QIXUE_SRC/package-lock.json \
+         $QIXUE_SRC/backend/package-lock.json \
+         ${QIXUE_SRC:-.}/../src/rust-probe/Cargo.lock ; do
   if [ -f "$f" ]; then
     echo "| $(basename "$f") | $(sha256sum "$f" | cut -d' ' -f1) | $(stat -c%s "$f") |"
   else
@@ -97,7 +98,7 @@ done
 echo
 echo '## 源码基线'
 echo
-cd /workspace/qixue-lab/src/yibubang 2>/dev/null && {
+cd $QIXUE_SRC 2>/dev/null && {
   echo "- commit: \`$(git rev-parse HEAD)\`"
   echo "- 短哈希: \`$(git rev-parse --short HEAD)\`"
   echo "- 提交时间: $(git log -1 --format=%cI)"

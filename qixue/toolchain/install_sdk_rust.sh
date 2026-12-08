@@ -3,7 +3,8 @@
 # 前提：binfmt_misc 已注册 qemu-x86_64（见 toolchain/enable_qemu.sh）
 set -euo pipefail
 
-T=/workspace/qixue-lab/toolchain
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+T="${QIXUE_TOOLCHAIN:-$SCRIPT_DIR}"
 export JAVA_HOME="$T/jdk"
 export PATH="$JAVA_HOME/bin:$T/flutter/bin:$PATH"
 export PUB_CACHE="$T/pub-cache"

@@ -59,9 +59,9 @@ git merge --no-ff integration
 每次 `integration → main` 必须全绿：
 
 ```bash
-export PATH=/workspace/qixue-lab/toolchain/flutter/bin:/workspace/qixue-lab/toolchain/jdk/bin:$PATH
-export PUB_CACHE=/workspace/qixue-lab/toolchain/pub-cache
-export ANDROID_HOME=/workspace/qixue-lab/toolchain/android-sdk
+export PATH=$TOOLCHAIN/flutter/bin:$TOOLCHAIN/jdk/bin:$PATH
+export PUB_CACHE=$TOOLCHAIN/pub-cache
+export ANDROID_HOME=$TOOLCHAIN/android-sdk
 
 flutter pub get
 flutter analyze --no-fatal-infos      # 基准：0 error / 0 warning

@@ -15,7 +15,8 @@
 
 set -uo pipefail
 
-FLUTTER_ROOT="${FLUTTER_ROOT:-/workspace/qixue-lab/toolchain/flutter}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+FLUTTER_ROOT="${FLUTTER_ROOT:-$SCRIPT_DIR/../flutter}"
 ENGINE="$FLUTTER_ROOT/bin/cache/artifacts/engine"
 CHECK_ONLY=0
 [ "${1:-}" = "--check" ] && CHECK_ONLY=1
