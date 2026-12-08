@@ -593,19 +593,25 @@ class OpenAiCompatibleClient implements AiSearchGateway {
 ///
 /// 只做分发，不做回退：第三方失败时把 error 事件原样交给上层。
 class AiRouterGateway implements AiSearchGateway, AiModelGateway {
+  /// 参数用接口类型而非具体类，便于注入替身做路由语义测试。
   AiRouterGateway({
-    AiSearchClient? builtin,
-    OpenAiCompatibleClient? thirdParty,
+    AiSearchGateway? builtin,
+    AiSearchGateway? thirdParty,
     AiModelRegistry? registry,
   })  : _registry = registry ?? AiModelRegistry.instance,
-        builtin = builtin ?? AiSearchClient() {
-    this.thirdParty = thirdParty ??
-        OpenAiCompatibleClient(registry: _registry);
-  }
+        builtin = builtin ?? AiSearchClient(),
+        thirdParty = thirdParty ??
+            OpenAiCompatibleClient(
+              registry: registry ?? AiModelRegistry.instance,
+            );
 
   final AiModelRegistry _registry;
-  final AiSearchClient builtin;
-  late final OpenAiCompatibleClient thirdParty;
+
+  /// 内置后端（医不帮自有回答服务）
+  final AiSearchGateway builtin;
+
+  /// 第三方生成路径（OpenAI 兼容）
+  final AiSearchGateway thirdParty;
 
   String _selected = 'stable';
 
@@ -617,9 +623,18 @@ class AiRouterGateway implements AiSearchGateway, AiModelGateway {
     final saved = prefs.getString('ai_answer_model');
     if (saved == null || saved.isEmpty) return;
     _selected = saved;
-    thirdParty.selectedCustomId = saved.startsWith('custom-') ? saved : null;
-    if (!_isThirdParty) {
-      await builtin.selectModel(saved);
+    if (thirdParty is OpenAiCompatibleClient) {
+      (thirdParty as OpenAiCompatibleClient).selectedCustomId =
+          saved.startsWith('custom-') ? saved : null;
+    }
+    if (!_isThirdParty) await _syncBuiltinSelection(saved);
+  }
+
+  /// 内置选中态同步：内置网关若实现 AiModelGateway 则写入，否则忽略
+  Future<void> _syncBuiltinSelection(String model) async {
+    final b = builtin;
+    if (b is AiModelGateway) {
+      await (b as AiModelGateway).selectModel(model);
     }
   }
 
@@ -628,7 +643,20 @@ class AiRouterGateway implements AiSearchGateway, AiModelGateway {
 
   @override
   Future<AiModelCatalog> models({bool refresh = false}) async {
-    final base = await builtin.models(refresh: refresh);
+    final b = builtin;
+    if (b is! AiModelGateway) {
+      // 内置网关未实现模型目录时，只返回自定义模型
+      final only = (await _registry.list())
+          .where((m) => m.enabled)
+          .map((m) => m.toCatalogModel())
+          .toList();
+      return AiModelCatalog(
+        models: only,
+        sourceUrl: '',
+        fetchedAt: DateTime.now(),
+      );
+    }
+    final base = await (b as AiModelGateway).models(refresh: refresh);
     final customs = (await _registry.list())
         .where((m) => m.enabled)
         .map((m) => m.toCatalogModel())
@@ -647,11 +675,12 @@ class AiRouterGateway implements AiSearchGateway, AiModelGateway {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString('ai_answer_model', model);
     _selected = model;
-    thirdParty.selectedCustomId = model.startsWith('custom-') ? model : null;
-    // 内置选中态同步给原客户端，避免两条路径各存一份
-    if (!_isThirdParty) {
-      await builtin.selectModel(model);
+    if (thirdParty is OpenAiCompatibleClient) {
+      (thirdParty as OpenAiCompatibleClient).selectedCustomId =
+          model.startsWith('custom-') ? model : null;
     }
+    // 内置选中态同步给原客户端，避免两条路径各存一份
+    if (!_isThirdParty) await _syncBuiltinSelection(model);
   }
 
   @override
@@ -665,7 +694,10 @@ class AiRouterGateway implements AiSearchGateway, AiModelGateway {
     String requestId,
   ) {
     if (_isThirdParty) {
-      thirdParty.selectedCustomId = _selected;
+      if (thirdParty is OpenAiCompatibleClient) {
+        (thirdParty as OpenAiCompatibleClient).selectedCustomId = _selected;
+      }
+      // 选中第三方即完全替换生成路径：不再调用内置，不回退
       return thirdParty.search(question, history, requestId);
     }
     return builtin.search(question, history, requestId);
