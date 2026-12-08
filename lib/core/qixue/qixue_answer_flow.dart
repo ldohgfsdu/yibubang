@@ -26,16 +26,29 @@ class QuestionKeyDto {
   const QuestionKeyDto({
     required this.system,
     required this.optionCount,
-    required this.answerIndex,
+    this.answerIndex = -1,
+    this.answerIndices = const [],
   });
+
   final String system;
   final int optionCount;
+
+  /// 单选：唯一正确答案索引
   final int answerIndex;
+
+  /// 多选：完整正确答案索引集合。非空时 Core 走多选完整集合比对。
+  ///
+  /// 判据：与标准答案集合**完全相等**才算对（少选/多选/越界均判错）。
+  /// 提交端拼接顺序不影响结果（Core 内部排序去重后比较）。
+  final List<int> answerIndices;
+
+  bool get isMulti => answerIndices.isNotEmpty;
 
   Map<String, dynamic> toJson() => {
         'system': system,
         'option_count': optionCount,
         'answer_index': answerIndex,
+        'answer_indices': answerIndices,
       };
 }
 

@@ -47,6 +47,7 @@ class _QuestionOptionsViewState extends State<QuestionOptionsView> {
   Future<void> _loadQixueMode() async {
     final on = await QixueSession.instance.isSelected();
     if (!mounted) return;
+    widget.controller.setQixueModeActive(on);
     setState(() {
       _qixueMode = on;
       _qixueModeLoaded = true;

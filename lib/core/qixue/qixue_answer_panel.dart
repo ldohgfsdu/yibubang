@@ -13,6 +13,7 @@ import 'package:flutter/material.dart';
 import '../../models/question.dart';
 import '../../screens/question_detail/question_detail_controller.dart';
 import 'qixue_answer_flow.dart';
+import 'qixue_draft.dart';
 import 'qixue_session.dart';
 
 class QixueAnswerPanel extends StatefulWidget {
@@ -42,34 +43,13 @@ class QixueAnswerPanel extends StatefulWidget {
   State<QixueAnswerPanel> createState() => _QixueAnswerPanelState();
 }
 
-/// 一次提交的完整草稿（提交开始即冻结）
-class _Draft {
-  _Draft({
-    required this.eventId,
-    required this.response,
-    required this.occurredAtMs,
-    required this.learnerId,
-    required this.itemVersion,
-    required this.taskId,
-    required this.sandbox,
-  });
-
-  final String eventId;
-  final String response;
-  final int occurredAtMs;
-  final String learnerId;
-  final String itemVersion;
-  final String taskId;
-  final bool sandbox;
-}
-
 class _QixueAnswerPanelState extends State<QixueAnswerPanel> {
   /// 当前选择（多选为 Set，单选为单值集合）
   final Set<String> _selected = {};
   bool _busy = false;
   SubmitOutcome? _last;
   String? _errorText;
-  _Draft? _frozen; // 提交中/失败重试时复用
+  QixueDraft? _frozen; // 提交中/失败重试时复用
 
   bool get _isMulti => widget.question.type == '2';
   bool get _committed => _last?.allowFeedback == true;
@@ -80,14 +60,23 @@ class _QixueAnswerPanelState extends State<QixueAnswerPanel> {
 
   int get _optionCount => _opts.length;
 
-  int get _answerIndex {
-    final ans = (widget.question.answer ?? '').trim().toUpperCase();
-    if (ans.isEmpty) return -1;
-    final key = ans.substring(0, 1);
+  /// 标准答案的选项索引集合（多选完整集合 / 单选单值）
+  List<int> get _answerIndices {
+    final raw = (widget.question.answer ?? '').trim().toUpperCase();
+    if (raw.isEmpty) return const [];
+    final keys = raw.split('').where((c) => c.trim().isNotEmpty).toSet();
+    final out = <int>[];
     for (var i = 0; i < _opts.length; i++) {
-      if ((_opts[i]['key'] as String? ?? '').toUpperCase() == key) return i;
+      final k = (_opts[i]['key'] as String? ?? '').toUpperCase();
+      if (keys.contains(k)) out.add(i);
     }
-    return -1;
+    out.sort();
+    return out;
+  }
+
+  int get _answerIndex {
+    final idx = _answerIndices;
+    return idx.isEmpty ? -1 : idx.first;
   }
 
   /// 分组键：Question 无 subjectName，用 chapterId
@@ -98,7 +87,8 @@ class _QixueAnswerPanelState extends State<QixueAnswerPanel> {
 
   /// 答案编码：与 Core QuestionKey.grade 对齐
   ///   - 单选：单个选项 key（"1"）
-  ///   - 多选：按 key 升序拼接（"13"）
+  ///   - 多选：选中 key 升序拼接（"13"）。Core 内部会再排序去重，
+  ///     因此拼接顺序不影响判分；判据是集合完全相等。
   String get _encodedResponse {
     final keys = _selected.toList()..sort();
     return keys.join();
@@ -122,22 +112,17 @@ class _QixueAnswerPanelState extends State<QixueAnswerPanel> {
     });
   }
 
-  /// 首次提交前冻结草稿；重试时复用同一草稿
-  _Draft _freezeDraft(String confidence) {
-    final existing = _frozen;
-    if (existing != null) return existing;
-    final at = DateTime.now().millisecondsSinceEpoch;
-    final d = _Draft(
-      eventId: 'qx-${widget.learnerId}-${widget.question.id}-$at',
-      response: _encodedResponse,
-      occurredAtMs: at,
+  /// 首次提交前冻结草稿；重试复用同一对象（字段不可变）
+  QixueDraft _freezeDraft(String confidence) {
+    return _frozen ??= QixueDraft.freeze(
       learnerId: widget.learnerId,
+      itemId: widget.question.id,
       itemVersion: widget.itemVersion,
       taskId: widget.taskId,
+      response: _encodedResponse,
+      confidence: confidence,
       sandbox: true,
     );
-    _frozen = d;
-    return d;
   }
 
   Future<void> _submit(String confidence) async {
@@ -173,8 +158,9 @@ class _QixueAnswerPanelState extends State<QixueAnswerPanel> {
         system: _systemKey,
         optionCount: _optionCount,
         answerIndex: _answerIndex,
+        answerIndices: _isMulti ? _answerIndices : const [],
       ),
-      confidence: confidence,
+      confidence: draft.confidence,
       taskId: draft.taskId,
       occurredAtMs: draft.occurredAtMs,
       sandbox: draft.sandbox,

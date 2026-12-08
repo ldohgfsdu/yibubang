@@ -16,6 +16,7 @@ import '../screens/question_detail_page.dart';
 import '../screens/question_detail/question_detail_controller.dart';
 import '../screens/settings_page.dart';
 import '../core/qixue/qixue_answer_flow.dart';
+import '../core/qixue/qixue_draft.dart';
 import '../core/qixue/qixue_session.dart';
 import '../core/qixue/qixue_task_repository.dart';
 import '../repositories/spaced_review_repository.dart';
@@ -75,6 +76,9 @@ class _DailyReviewPageState extends State<DailyReviewPage> {
   bool _qixueBusy = false;
   String? _qixueError;
   final Map<String, String> _qixueTaskIds = {};
+
+  /// 当前题冻结的草稿（复用题目页机制：重试不改任何原始字段）
+  QixueDraft? _qixueDraft;
   bool _isAnswerRevealed = false;
   DateTime _questionStartTime = DateTime.now();
   List<QuestionNote> _currentNotes = [];
@@ -297,6 +301,17 @@ class _DailyReviewPageState extends State<DailyReviewPage> {
       return;
     }
 
+    // ---- 冻结草稿：重试复用同一 eventId / response / confidence / occurredAtMs ----
+    final draft = _qixueDraft ??= QixueDraft.freeze(
+      learnerId: 'local',
+      itemId: q.id,
+      itemVersion: 'v1',
+      taskId: _qixueTaskIds[q.id] ?? 'practice',
+      response: response,
+      confidence: confidence,
+      sandbox: true,
+    );
+
     final session = QixueSession.instance;
     final flow = await session.ensureReady();
     if (flow == null) {
@@ -311,37 +326,42 @@ class _DailyReviewPageState extends State<DailyReviewPage> {
     });
 
     final opts = QuestionDetailController.getOptionJson(q);
-    final ansKey = (q.answer ?? '').trim().toUpperCase();
-    var answerIndex = -1;
+    final ansRaw = (q.answer ?? '').trim().toUpperCase();
+    final ansKeys = ansRaw.split('').where((c) => c.trim().isNotEmpty).toSet();
+    final answerIndices = <int>[];
     for (var i = 0; i < opts.length; i++) {
-      if ((opts[i]['key'] as String? ?? '').toUpperCase() ==
-          (ansKey.isEmpty ? '' : ansKey.substring(0, 1))) {
-        answerIndex = i;
-        break;
-      }
+      final k = (opts[i]['key'] as String? ?? '').toUpperCase();
+      if (ansKeys.contains(k)) answerIndices.add(i);
     }
+    answerIndices.sort();
+    final isMulti = _isMultiChoice(q);
 
     final outcome = await flow.submit(
-      learnerId: 'local',
+      learnerId: draft.learnerId,
       itemId: q.id,
-      itemVersion: 'v1',
-      response: response,
+      itemVersion: draft.itemVersion,
+      response: draft.response,
       questionKey: QuestionKeyDto(
         system: q.chapterId ?? '未分类',
         optionCount: opts.length,
-        answerIndex: answerIndex,
+        answerIndex: answerIndices.isEmpty ? -1 : answerIndices.first,
+        answerIndices: isMulti ? answerIndices : const [],
       ),
-      confidence: confidence,
-      taskId: _qixueTaskIds[q.id] ?? 'practice',
+      confidence: draft.confidence,
+      taskId: draft.taskId,
+      occurredAtMs: draft.occurredAtMs,
+      sandbox: draft.sandbox,
+      eventId: draft.eventId,
     );
 
     if (!mounted) return;
     setState(() {
       _qixueBusy = false;
       if (outcome.allowFeedback) {
-        _selectedOption = response;
+        _selectedOption = draft.response;
         _isAnswerSubmitted = true;
         _qixueError = null;
+        _qixueDraft = null; // 成功后允许下一题重新冻结
       } else {
         _qixueError = outcome.message ?? '提交失败，草稿已保留，可重试';
       }
@@ -475,8 +495,27 @@ class _DailyReviewPageState extends State<DailyReviewPage> {
     );
   }
 
-  /// 奇学：作答已由 Core 持久化，仅推进本地队列，不触发旧调度
-  void _advanceAfterQixue() {
+  /// 奇学：作答已由 Core 持久化，仅推进本地队列，不触发旧调度。
+  /// 推进前从 qixue.db 重新读取该题任务，确认真实消费/重排，而不是凭页面跳转判定成功。
+  Future<void> _advanceAfterQixue() async {
+    final item = _currentItem;
+    final q = item?.question;
+    if (q != null) {
+      final flow = await QixueSession.instance.ensureReady();
+      if (flow != null) {
+        final repo = QixueTaskRepository(flow.store);
+        final t = await repo.taskOf('local', q.id, 'v1');
+        // 任务被消费（无到期）或已重排（新 dueAt）都算成功；
+        // 若仍是原 taskId 且未到期，说明未被消费，留在本题提示用户
+        if (t != null && t.taskId == (_qixueTaskIds[q.id] ?? '')) {
+          if (mounted) {
+            setState(() => _qixueError = '任务未被消费，请重试或检查 Core');
+          }
+          return;
+        }
+        _qixueTaskIds.remove(q.id);
+      }
+    }
     if (!mounted) return;
     setState(() {
       _isAnswerSubmitted = false;
@@ -496,7 +535,7 @@ class _DailyReviewPageState extends State<DailyReviewPage> {
   Future<void> _onRatingSelected(ReviewRating rating) async {
     // 奇学模式：Core 已在提交时完成调度与持久化，这里只推进队列，不写旧引擎
     if (_qixueMode) {
-      _advanceAfterQixue();
+      await _advanceAfterQixue();
       return;
     }
     final item = _currentItem;
@@ -801,6 +840,25 @@ class _DailyReviewPageState extends State<DailyReviewPage> {
           ),
         ),
 
+        // 奇学模式：提交成功后显示「下一题」，复用原有队列推进
+        if (_qixueMode && _isAnswerSubmitted)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
+            child: Row(
+              children: [
+                Expanded(
+                  child: FilledButton.icon(
+                    onPressed: _qixueBusy ? null : () => _advanceAfterQixue(),
+                    icon: const Icon(Icons.arrow_forward_rounded),
+                    label: Text(
+                      _currentIndex + 1 >= _queue.length ? '完成今日任务' : '下一题',
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+
         // 奇学模式：提交前显示自信度按钮（提交成功后才进入评级/揭晓）
         if (_qixueMode && !_isAnswerSubmitted)
           Padding(
@@ -875,7 +933,8 @@ class _DailyReviewPageState extends State<DailyReviewPage> {
         AnimatedSize(
           duration: const Duration(milliseconds: 250),
           curve: Curves.easeOutCubic,
-          child: _canRate
+          // 奇学模式：Core 已裁决，不需要旧 SM-2/FSRS 四档评级
+          child: (_canRate && !_qixueMode)
               ? _buildRatingBar(item, theme, scheme)
               : const SizedBox.shrink(),
         ),

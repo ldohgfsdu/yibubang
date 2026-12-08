@@ -587,6 +587,30 @@ class QuestionDetailController extends ChangeNotifier
 
   final Map<String, String> _qixueTaskIds = {};
 
+  /// 本会话内已由奇学 Core 提交成功的题目（用于答案暴露门禁）
+  final Set<String> _qixueCommitted = {};
+
+  /// 该题是否已在本会话内完成奇学提交
+  bool isQixueCommitted(String itemId) => _qixueCommitted.contains(itemId);
+
+  /// 奇学模式下是否应隐藏答案与解析
+  /// - 非奇学模式：始终 false（保持原行为）
+  /// - 奇学模式：本会话未提交过该题 → true
+  bool shouldHideAnswerInQixue(Question q) {
+    if (!_qixueModeActive) return false;
+    return !_qixueCommitted.contains(q.id);
+  }
+
+  bool _qixueModeActive = false;
+  bool get qixueModeActive => _qixueModeActive;
+
+  /// 由页面在加载设置后同步
+  void setQixueModeActive(bool v) {
+    if (_qixueModeActive == v) return;
+    _qixueModeActive = v;
+    notifyListeners();
+  }
+
   /// 由上层（每日计划/复习入口）注入到期任务
   void setQixueTasks(Map<String, String> taskIdByItem) {
     _qixueTaskIds
@@ -630,6 +654,7 @@ class QuestionDetailController extends ChangeNotifier
       context: null,
       rollback: () {},
     );
+    _qixueCommitted.add(question.id);
     userQuestions[index].status = userQuestion.status;
     onStateChanged?.call();
   }
