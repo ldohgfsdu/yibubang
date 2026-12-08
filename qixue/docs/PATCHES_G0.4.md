@@ -249,6 +249,30 @@ if (widget.controller.shouldHideAnswerInQixue(q)) {
 | ABI | 未变（`0x0002_0000`），Dart 侧无需改动 |
 | 判据 | 复测提交后无 StateError，解析区显示本次判分，答对时任务从队列消失 |
 
+### F-08 · fail-closed 门禁误伤上游功能（CI 4 项回归，已修）
+
+| 项 | 内容 |
+|---|---|
+| 发现 | CI run 48055668386（commit 111f243）`analyze + test` 失败，4 项上游测试红 |
+| 失败项 | `question_cut_test`×2（找不到「隐藏题目内容」）、`desktop_reading_interaction_test`、`home_startup_tabs_test` |
+| 根因 | F-01 的修复把「设置未确认」当作奇学开启处理。测试环境不跑 `main()`，`selectedSync` 为 null → `shouldHideAnswerInQixue` 恒为 true → `QuestionPageItem` 一律返回未答视图，斩题按钮、阅读交互、首页恢复全部被拦掉 |
+| 真实影响 | 若 `SharedPreferences` 读取异常导致预热失败，**全站题目**都会变成「未答视图」，属于功能性瘫痪，比首帧泄露严重得多 |
+| 修复 | `shouldHideAnswerInQixue`：`_qixueModeActive ?? selectedSync ?? false`（未确认按非奇学）；`question_options_view`：`_qixueMode ?? false` |
+| 为什么仍然安全 | 奇学拦截的首道防线在 `question_options_view` 的奇学分支（提交前只渲染面板、不渲染选项高亮），它不依赖 controller 的三态；`main()` 的 `warmUp()` 是 `await`，首帧前必然完成预热 |
+| 取舍记录 | 「宁可泄露一帧」优于「全站不可用」。若后续要求强保证，应在 `main()` 里对 warmUp 失败显式降级并提示，而不是让门禁默认全拦 |
+| 判据 | CI 4 项恢复绿；奇学模式下仍不暴露答案 |
+
+### F-09 · initState 中同步通知 controller 触发 build 期 setState（CI 8 项回归，已修）
+
+| 项 | 内容 |
+|---|---|
+| 发现 | CI run 48057517272（commit 972b67d）`analyze + test` 失败，`+551 ~14 -8` |
+| 失败项 | `question_shortcuts_test`×4、`desktop_reading_interaction_test`、`home_startup_tabs_test` 等 8 项 |
+| 报错 | `setState() or markNeedsBuild() called during build.` — 触发方 `QuestionDetailController` 的 `notifyListeners()`，受影响控件 `ListenableBuilder`，当时正在构建 `SelectionRegistrarScope` |
+| 根因 | F-01 修复时在 `_QuestionOptionsViewState.initState` 里同步调用 `widget.controller.setQixueModeActive(cached)`。`initState` 处于 build 期间，`notifyListeners` 会标记 `ListenableBuilder` 需要重建，命中框架断言 |
+| 修复 | `initState` 只读 `QixueSession.instance.selectedSync` 到本地字段，不同步通知 controller；controller 的同步交给 `_loadQixueMode()`（异步、post-frame 安全） |
+| 判据 | CI 8 项恢复绿；奇学模式下 controller 的门禁状态在首帧后即可用 |
+
 ### 修复涉及文件
 
 | 文件 | 本次 +/− | 性质 |
