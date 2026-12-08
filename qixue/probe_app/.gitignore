@@ -1,0 +1,4 @@
+.dart_tool/
+build/
+android/.gradle/
+android/app/src/main/jniLibs/

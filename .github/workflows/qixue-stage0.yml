@@ -9,11 +9,10 @@ name: qixue-stage0
 
 on:
   workflow_dispatch:
-  push:
-    branches: [main, integration]
-    paths-ignore:
-      - 'docs/**'
-      - '**.md'
+  # push 自动触发已移除：上游同步推送时不烧 CI，改为手动 dispatch
+  # 需要恢复时取消下面注释
+  # push:
+  #   branches: [main, integration]
 
 permissions:
   contents: read
@@ -128,7 +127,16 @@ jobs:
       - name: build release apk (arm64)
         run: |
           set -o pipefail
-          flutter build apk --release --target-platform android-arm64 2>&1 | tee build.log
+          for attempt in 1 2 3; do
+            echo "=== attempt $attempt ==="
+            if flutter build apk --release --target-platform android-arm64 2>&1 | tee build.log; then
+              exit 0
+            fi
+            echo "::warning::build attempt $attempt failed, retry in 20s"
+            sleep 20
+          done
+          echo "::error::build failed after 3 attempts"
+          exit 1
 
       - name: Collect
         run: |
@@ -188,7 +196,16 @@ jobs:
       - name: build release apk (arm64)
         run: |
           set -o pipefail
-          flutter build apk --release --target-platform android-arm64 2>&1 | tee build.log
+          for attempt in 1 2 3; do
+            echo "=== attempt $attempt ==="
+            if flutter build apk --release --target-platform android-arm64 2>&1 | tee build.log; then
+              exit 0
+            fi
+            echo "::warning::build attempt $attempt failed, retry in 20s"
+            sleep 20
+          done
+          echo "::error::build failed after 3 attempts"
+          exit 1
 
       - name: Collect
         run: |
@@ -224,8 +241,8 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            src/rust-probe/target
-          key: cargo-${{ runner.os }}-${{ env.RUST_VERSION }}-${{ hashFiles('src/rust-probe/Cargo.lock') }}
+            qixue/rust-probe/target
+          key: cargo-${{ runner.os }}-${{ env.RUST_VERSION }}-${{ hashFiles('qixue/rust-probe/Cargo.lock') }}
 
       - uses: actions/setup-java@v4
         with: { distribution: 'temurin', java-version: '17' }
@@ -239,13 +256,13 @@ jobs:
         run: cargo install cargo-ndk --version ${{ env.CARGO_NDK_VERSION }} --locked
 
       - name: rust unit tests
-        working-directory: src/rust-probe
+        working-directory: qixue/rust-probe
         run: |
           set -o pipefail
           cargo test --release 2>&1 | tee rust_test.log
 
       - name: build android arm64 cdylib
-        working-directory: src/rust-probe
+        working-directory: qixue/rust-probe
         run: |
           set -o pipefail
           cargo ndk -t arm64-v8a -o ../../artifacts/jniLibs build --release 2>&1 | tee ndk_build.log
@@ -260,7 +277,7 @@ jobs:
         run: |
           mkdir -p out
           cp -r artifacts/jniLibs out/ 2>/dev/null || true
-          cp src/rust-probe/rust_test.log src/rust-probe/ndk_build.log rust_env.txt out/ 2>/dev/null || true
+          cp qixue/rust-probe/rust_test.log qixue/rust-probe/ndk_build.log rust_env.txt out/ 2>/dev/null || true
           cd out && find . -type f -name '*.so' -exec sha256sum {} \; > SHA256SUMS.txt && cat SHA256SUMS.txt
 
       - uses: actions/upload-artifact@v4

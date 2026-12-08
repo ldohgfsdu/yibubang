@@ -1,0 +1,22 @@
+[package]
+name = "qixue_probe"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.91.1"
+
+[lib]
+name = "qixue_probe"
+crate-type = ["cdylib", "staticlib"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = "z"
+lto = true
+strip = true
+# panic 策略：unwind（奇学 Core 规定）
+# 注意：cdylib 跨 FFI 边界 unwind 是未定义行为，
+# 因此所有 extern "C" 函数体必须用 std::panic::catch_unwind 包裹。
+panic = "unwind"
