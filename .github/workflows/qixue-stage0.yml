@@ -9,10 +9,31 @@ name: qixue-stage0
 
 on:
   workflow_dispatch:
-  # push 自动触发已移除：上游同步推送时不烧 CI，改为手动 dispatch
-  # 需要恢复时取消下面注释
-  # push:
-  #   branches: [main, integration]
+  push:
+    branches: [main]
+    # 只在这些路径变更时触发；纯文档、标签、其他分支不触发
+    paths:
+      - 'lib/**'
+      - 'android/**'
+      - 'ios/**'
+      - 'linux/**'
+      - 'macos/**'
+      - 'windows/**'
+      - 'web/**'
+      - 'assets/**'
+      - 'pubspec.yaml'
+      - 'pubspec.lock'
+      - 'backend/**'
+      - 'ai_backend/**'
+      - 'textbook_worker/**'
+      - 'qixue/rust-probe/**'
+      - 'qixue/probe_app/**'
+      - '.github/workflows/qixue-stage0.yml'
+
+# 同一 ref 只保留最新一次运行，新提交取消旧的
+concurrency:
+  group: qixue-stage0-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -132,10 +153,16 @@ jobs:
             if flutter build apk --release --target-platform android-arm64 2>&1 | tee build.log; then
               exit 0
             fi
-            echo "::warning::build attempt $attempt failed, retry in 20s"
-            sleep 20
+            # 只有网络类错误才重试；代码/配置错误直接失败
+            if grep -qiE 'could not resolve|connection (reset|refused)|tls|timed out|network is unreachable|gradle plugin portal|unable to access|502|503|504' build.log; then
+              echo "::warning::network error on attempt $attempt, retry in 20s"
+              sleep 20
+            else
+              echo "::error::deterministic failure (non-network), no retry"
+              exit 1
+            fi
           done
-          echo "::error::build failed after 3 attempts"
+          echo "::error::build failed after 3 network retries"
           exit 1
 
       - name: Collect
@@ -201,10 +228,16 @@ jobs:
             if flutter build apk --release --target-platform android-arm64 2>&1 | tee build.log; then
               exit 0
             fi
-            echo "::warning::build attempt $attempt failed, retry in 20s"
-            sleep 20
+            # 只有网络类错误才重试；代码/配置错误直接失败
+            if grep -qiE 'could not resolve|connection (reset|refused)|tls|timed out|network is unreachable|gradle plugin portal|unable to access|502|503|504' build.log; then
+              echo "::warning::network error on attempt $attempt, retry in 20s"
+              sleep 20
+            else
+              echo "::error::deterministic failure (non-network), no retry"
+              exit 1
+            fi
           done
-          echo "::error::build failed after 3 attempts"
+          echo "::error::build failed after 3 network retries"
           exit 1
 
       - name: Collect
