@@ -1249,6 +1249,63 @@ class DailyReviewService {
     }).toList();
   }
 
+  /// 奇学模式：用 qixue.db 的到期任务构造今日会话（G0.4 · B02）
+  ///
+  /// 与 buildDailySession 的区别：
+  ///   - 到期队列来自 qixue.db 的投影，不是 SpacedReviewItem
+  ///   - 题目本身仍复用既有题库加载路径
+  ///   - 不写任何调度状态（调度由 Core 在作答时产出）
+  Future<DailyReviewSession> buildQixueDueSession({
+    required ReviewPlan plan,
+    required List<String> dueItemIds,
+    int completedNewToday = 0,
+    int completedReviewToday = 0,
+  }) async {
+    final questions = await _loadQuestionsByIds(dueItemIds, plan: plan);
+    final userDb = await _userDbHelper.database;
+    final userQuestions = <String, UserQuestion>{};
+    if (dueItemIds.isNotEmpty) {
+      await ChunkedQueryExecutor.runChunkedVoid<String>(
+        items: dueItemIds,
+        chunkSize: 500,
+        action: (chunk) async {
+          final ph = List.filled(chunk.length, '?').join(',');
+          final rows = await userDb.rawQuery(
+            'SELECT * FROM UserQuestion WHERE id IN ($ph)',
+            chunk,
+          );
+          for (final r in rows) {
+            final uq = UserQuestion.fromMap(r);
+            userQuestions[uq.id] = uq;
+          }
+        },
+      );
+    }
+
+    final due = <DailyReviewQueueItem>[];
+    for (final id in dueItemIds) {
+      final q = questions[id];
+      if (q == null) continue;
+      due.add(DailyReviewQueueItem(
+        questionId: id,
+        isNew: false,
+        question: q,
+        userQuestion: userQuestions[id],
+        bankId: q.sourceBankId ?? plan.bankId,
+      ));
+    }
+
+    return DailyReviewSession(
+      plan: plan,
+      date: DateTime.now(),
+      dueQueue: due,
+      newQueue: const [],
+      completedNewToday: completedNewToday,
+      completedReviewToday: completedReviewToday,
+      isCramMode: false,
+    );
+  }
+
   /// 根据用户自定义抽题源（错题、收藏、笔记、新题）与覆盖课程抽取今日新题
   Future<List<DailyReviewQueueItem>> _drawNewQuestionQueue({
     required ReviewPlan plan,

@@ -15,6 +15,10 @@ import '../models/spaced_review_item.dart';
 import '../screens/question_detail_page.dart';
 import '../screens/question_detail/question_detail_controller.dart';
 import '../screens/settings_page.dart';
+import '../core/qixue/qixue_answer_flow.dart';
+import '../core/qixue/qixue_session.dart';
+import '../core/qixue/qixue_task_repository.dart';
+import '../repositories/spaced_review_repository.dart';
 import '../services/daily_review_service.dart';
 import '../services/note_service.dart';
 import '../services/spaced_repetition_engine.dart';
@@ -65,6 +69,12 @@ class _DailyReviewPageState extends State<DailyReviewPage> {
   String? _selectedOption;
   final Set<String> _selectedOptions = {};
   bool _isAnswerSubmitted = false;
+
+  /// 奇学模式（G0.4）：到期队列来自 qixue.db，作答经 Core 裁决
+  bool _qixueMode = false;
+  bool _qixueBusy = false;
+  String? _qixueError;
+  final Map<String, String> _qixueTaskIds = {};
   bool _isAnswerRevealed = false;
   DateTime _questionStartTime = DateTime.now();
   List<QuestionNote> _currentNotes = [];
@@ -127,6 +137,35 @@ class _DailyReviewPageState extends State<DailyReviewPage> {
     try {
       await _serviceReady;
       if (!mounted) return;
+
+      // ---- 奇学模式：到期队列来自 qixue.db（G0.4 · B02）----
+      _qixueMode = await QixueSession.instance.isSelected();
+      if (_qixueMode) {
+        final flow = await QixueSession.instance.ensureReady();
+        if (flow == null) {
+          if (mounted) {
+            setState(() {
+              _loading = false;
+              _errorMessage =
+                  QixueSession.instance.coreError ?? '奇学 Core 不可用';
+            });
+          }
+          return;
+        }
+        final repo = QixueTaskRepository(flow.store);
+        final due = await repo.dueTasks('local');
+        _qixueTaskIds
+          ..clear()
+          ..addEntries(due.map((t) => MapEntry(t.itemId, t.taskId)));
+        final session = await _service.buildQixueDueSession(
+          plan: widget.plan ??
+              (await SpacedReviewRepository().getOrCreateActivePlan()),
+          dueItemIds: due.map((t) => t.itemId).toList(),
+        );
+        if (mounted) _applySession(session);
+        return;
+      }
+
       final summary = await _service.getTodaySummary(customPlan: widget.plan);
       _streakDays = summary.streakDays;
 
@@ -223,12 +262,88 @@ class _DailyReviewPageState extends State<DailyReviewPage> {
   }
 
   void _selectChoice(String key, {required bool isMulti}) {
+    // 奇学模式：仅记录选择，不揭晓答案，等 Core 裁决后由回调置位
+    if (_qixueMode) {
+      setState(() {
+        if (isMulti) {
+          if (!_selectedOptions.remove(key)) _selectedOptions.add(key);
+        } else {
+          _selectedOption = key;
+        }
+        _qixueError = null;
+      });
+      return;
+    }
     setState(() {
       if (isMulti) {
         if (!_selectedOptions.remove(key)) _selectedOptions.add(key);
       } else {
         _selectedOption = key;
         _isAnswerSubmitted = true;
+      }
+    });
+  }
+
+  /// 奇学提交：Core 裁决 + 持久化成功后，才置 _isAnswerSubmitted
+  Future<void> _submitQixue(String confidence) async {
+    final item = _currentItem;
+    final q = item?.question;
+    if (item == null || q == null || _qixueBusy) return;
+
+    final keys = _selectedOptions.toList()..sort();
+    final response = keys.isNotEmpty ? keys.join() : (_selectedOption ?? '');
+    if (response.isEmpty) {
+      setState(() => _qixueError = '请先选择答案');
+      return;
+    }
+
+    final session = QixueSession.instance;
+    final flow = await session.ensureReady();
+    if (flow == null) {
+      setState(() => _qixueError =
+          session.coreError ?? '奇学 Core 不可用，草稿已保留，可重试');
+      return;
+    }
+
+    setState(() {
+      _qixueBusy = true;
+      _qixueError = null;
+    });
+
+    final opts = QuestionDetailController.getOptionJson(q);
+    final ansKey = (q.answer ?? '').trim().toUpperCase();
+    var answerIndex = -1;
+    for (var i = 0; i < opts.length; i++) {
+      if ((opts[i]['key'] as String? ?? '').toUpperCase() ==
+          (ansKey.isEmpty ? '' : ansKey.substring(0, 1))) {
+        answerIndex = i;
+        break;
+      }
+    }
+
+    final outcome = await flow.submit(
+      learnerId: 'local',
+      itemId: q.id,
+      itemVersion: 'v1',
+      response: response,
+      questionKey: QuestionKeyDto(
+        system: q.chapterId ?? '未分类',
+        optionCount: opts.length,
+        answerIndex: answerIndex,
+      ),
+      confidence: confidence,
+      taskId: _qixueTaskIds[q.id] ?? 'practice',
+    );
+
+    if (!mounted) return;
+    setState(() {
+      _qixueBusy = false;
+      if (outcome.allowFeedback) {
+        _selectedOption = response;
+        _isAnswerSubmitted = true;
+        _qixueError = null;
+      } else {
+        _qixueError = outcome.message ?? '提交失败，草稿已保留，可重试';
       }
     });
   }
@@ -360,8 +475,30 @@ class _DailyReviewPageState extends State<DailyReviewPage> {
     );
   }
 
+  /// 奇学：作答已由 Core 持久化，仅推进本地队列，不触发旧调度
+  void _advanceAfterQixue() {
+    if (!mounted) return;
+    setState(() {
+      _isAnswerSubmitted = false;
+      _selectedOption = null;
+      _selectedOptions.clear();
+      _qixueError = null;
+    });
+    if (_currentIndex + 1 >= _queue.length) {
+      Navigator.of(context).pop(true);
+    } else {
+      setState(() => _currentIndex++);
+      _resetQuestionState();
+    }
+  }
+
   /// 提交并进入下一题
   Future<void> _onRatingSelected(ReviewRating rating) async {
+    // 奇学模式：Core 已在提交时完成调度与持久化，这里只推进队列，不写旧引擎
+    if (_qixueMode) {
+      _advanceAfterQixue();
+      return;
+    }
     final item = _currentItem;
     if (item == null || _submitting) return;
     setState(() => _submitting = true);
@@ -663,6 +800,76 @@ class _DailyReviewPageState extends State<DailyReviewPage> {
             ),
           ),
         ),
+
+        // 奇学模式：提交前显示自信度按钮（提交成功后才进入评级/揭晓）
+        if (_qixueMode && !_isAnswerSubmitted)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                if (_qixueError != null)
+                  Container(
+                    margin: const EdgeInsets.only(bottom: 8),
+                    padding: const EdgeInsets.all(10),
+                    decoration: BoxDecoration(
+                      color: scheme.errorContainer,
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: Row(
+                      children: [
+                        Icon(Icons.error_outline,
+                            size: 18, color: scheme.onErrorContainer),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            _qixueError!,
+                            style: TextStyle(
+                                fontSize: 12, color: scheme.onErrorContainer),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    FilledButton(
+                      onPressed:
+                          _qixueBusy ? null : () => _submitQixue(Confidence.certain),
+                      child: const Text('确定'),
+                    ),
+                    OutlinedButton(
+                      onPressed: _qixueBusy
+                          ? null
+                          : () => _submitQixue(Confidence.uncertain),
+                      child: const Text('模糊'),
+                    ),
+                    OutlinedButton(
+                      onPressed:
+                          _qixueBusy ? null : () => _submitQixue(Confidence.guess),
+                      child: const Text('蒙的'),
+                    ),
+                    TextButton(
+                      onPressed:
+                          _qixueBusy ? null : () => _submitQixue(Confidence.unknown),
+                      child: const Text('直接提交'),
+                    ),
+                    if (_qixueBusy)
+                      const Padding(
+                        padding: EdgeInsets.only(left: 8),
+                        child: SizedBox(
+                          width: 16,
+                          height: 16,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        ),
+                      ),
+                  ],
+                ),
+              ],
+            ),
+          ),
 
         // 底部 Material 3 自适应 4 档评级栏（作答或揭晓答案后滑出）
         AnimatedSize(

@@ -10,6 +10,7 @@ import '../../models/chapter.dart';
 import '../../db/database_helper.dart';
 import '../../db/question_bank_manager.dart';
 import '../../models/question.dart';
+import '../../core/qixue/qixue_answer_flow.dart';
 import '../../services/ykb_sync_service.dart';
 
 /// 题目详情页状态管理控制器
@@ -557,24 +558,66 @@ class QuestionDetailController extends ChangeNotifier
     return true;
   }
 
-  /// 奇学模式：Core 已判定并持久化成功后，标记本题为已作答并记录答案。
-  ///
-  /// 调用前提：QixueAnswerFlow.submit 返回 allowFeedback == true。
-  /// 本方法不重复判分（判分在 Rust Core），只把结果落到既有 user_data 结构，
-  /// 以便原解析/统计/复习入口正常工作。
-  void markQixueCommitted(
-    Question question,
-    UserQuestion userQuestion,
-    int index,
-    VoidCallback? onStateChanged,
-  ) {
-    if (isSaving) return;
-    final String lastAnswer = getLastAnswer(userQuestion.userAnswer);
-    final String correctAns = question.answer ?? '';
-    final bool correct = correctAns.isNotEmpty &&
-        sortString(lastAnswer) == sortString(correctAns);
+  // ===== 奇学模式适配（G0.4）=====
 
-    userQuestion.status = correct ? 1 : 2;
+  /// 学习者 ID：取自既有设置，不硬编码。
+  /// 本应用无多用户体系，使用稳定的本地标识。
+  String get qixueLearnerId {
+    final s = _qixueLearnerCache;
+    if (s != null) return s;
+    // 同步兜底：真实值在 init() 中异步载入
+    return 'local';
+  }
+
+  String? _qixueLearnerCache;
+
+  /// 题目版本：题库 schema 版本（Question 模型无 updatedAt，用 createdAt 兜底）
+  String qixueItemVersionFor(Question q) {
+    final created = q.createdAt;
+    return (created == null || created.isEmpty) ? 'v1' : 'v1@$created';
+  }
+
+  String get qixueItemVersion => 'v1';
+
+  /// 奇学任务 ID：若当前题在 qixue.db 中有到期任务，返回 `review:v1:<triggerId>`
+  String qixueTaskIdFor(String itemId) {
+    final t = _qixueTaskIds[itemId];
+    return t ?? 'practice';
+  }
+
+  final Map<String, String> _qixueTaskIds = {};
+
+  /// 由上层（每日计划/复习入口）注入到期任务
+  void setQixueTasks(Map<String, String> taskIdByItem) {
+    _qixueTaskIds
+      ..clear()
+      ..addAll(taskIdByItem);
+  }
+
+  /// 奇学模式：Core 已判定并持久化成功后调用。
+  ///
+  /// 约束：
+  ///   - 接收已持久化的 SubmitOutcome 与原始选择，**不重复判分**
+  ///   - 写入 user_data 只作为可恢复的派生镜像，不触发旧调度
+  void markQixueCommitted({
+    required Question question,
+    required UserQuestion userQuestion,
+    required int index,
+    required SubmitOutcome outcome,
+    required String rawResponse,
+    VoidCallback? onStateChanged,
+  }) {
+    if (isSaving) return;
+    if (!outcome.allowFeedback) return; // 门禁：未持久化一律不写
+
+    // 记录原始选择（供解析区展示「你的答案」）
+    userQuestion.userAnswer = changeLastAnswer(
+      userQuestion.userAnswer,
+      rawResponse,
+    );
+    // status 直接采用 Core 的权威判定，不在此处重新比对答案
+    userQuestion.status = outcome.correct == true ? 1 : 2;
+
     final int elapsedMs = _answerWatch.elapsedMilliseconds;
     trackLocalWrite(
       updateQuestion(

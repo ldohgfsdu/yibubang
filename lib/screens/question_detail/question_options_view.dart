@@ -74,14 +74,19 @@ class _QuestionOptionsViewState extends State<QuestionOptionsView> {
         (widget.question.type == '1' || widget.question.type == '2')) {
       return QixueAnswerPanel(
         question: widget.question,
-        learnerId: 'local',
-        onCommitted: () {
-          // 提交成功后才允许父组件揭晓答案
+        learnerId: widget.controller.qixueLearnerId,
+        itemVersion: widget.controller.qixueItemVersion,
+        taskId: widget.controller.qixueTaskIdFor(widget.question.id),
+        onCommitted: (outcome, rawResponse) {
+          // 只有已持久化的权威结果才会走到这里；把结果与原始选择交给 controller，
+          // 由它写派生镜像，不重复判分。
           widget.controller.markQixueCommitted(
-            widget.question,
-            widget.userQuestion,
-            widget.index,
-            widget.onStateChanged,
+            question: widget.question,
+            userQuestion: widget.userQuestion,
+            index: widget.index,
+            outcome: outcome,
+            rawResponse: rawResponse,
+            onStateChanged: widget.onStateChanged,
           );
         },
       );
