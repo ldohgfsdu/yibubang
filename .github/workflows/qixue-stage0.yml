@@ -357,11 +357,33 @@ jobs:
             echo "::error::$SO 体积异常（$SIZE B < 100000 B），判定失败"
             exit 1
           fi
-          # ELF AArch64 校验
-          if ! head -c 20 "$SO" | od -An -tx1 | tr -d ' \n' | grep -qi '7f454c46020101000000000000000000000200b7'; then
-            echo "::error::$SO 不是 AArch64 ELF，判定失败"
-            exit 1
+          # ELF 校验：ELF64 / AArch64 / ET_DYN（共享对象）
+          # 关键：e_type 必须是 0x0003 (ET_DYN)，不是 0x0002 (ET_EXEC)
+          if command -v readelf >/dev/null 2>&1; then
+            HDR=$(readelf -h "$SO")
+            echo "$HDR" | grep -qE 'Class:[[:space:]]+ELF64'     || { echo "::error::不是 ELF64"; exit 1; }
+            echo "$HDR" | grep -qE 'Type:[[:space:]]+DYN'        || { echo "::error::不是 ET_DYN（共享对象）"; exit 1; }
+            echo "$HDR" | grep -qE 'Machine:[[:space:]]+AArch64' || { echo "::error::不是 AArch64"; exit 1; }
+          else
+            # readelf 不可用：纯 shell 按字节校验
+            MAGIC=$(head -c 4  "$SO" | od -An -tx1 | tr -d ' \n')
+            CLASS=$(head -c 5  "$SO" | tail -c 1 | od -An -tx1 | tr -d ' \n')
+            ETYPE=$(head -c 18 "$SO" | tail -c 2 | od -An -tx1 | tr -d ' \n')
+            EMACH=$(head -c 20 "$SO" | tail -c 2 | od -An -tx1 | tr -d ' \n')
+            [ "$MAGIC" = "7f454c46" ] || { echo "::error::magic=$MAGIC 不是 ELF"; exit 1; }
+            [ "$CLASS" = "02" ]       || { echo "::error::EI_CLASS=$CLASS 不是 64 位"; exit 1; }
+            [ "$ETYPE" = "0300" ]     || { echo "::error::e_type=$ETYPE 不是 ET_DYN(0300)"; exit 1; }
+            [ "$EMACH" = "b700" ]     || { echo "::error::e_machine=$EMACH 不是 AArch64(b700)"; exit 1; }
+            echo "字节校验通过: magic=$MAGIC class=$CLASS e_type=$ETYPE e_machine=$EMACH"
           fi
+          # 三个 ABI 导出符号必须存在
+          for SYM in qx_abi_version qx_evaluate qx_free; do
+            if ! readelf --dyn-syms --wide "$SO" 2>/dev/null | grep -qw "$SYM"; then
+              echo "::error::缺少导出符号 $SYM"
+              exit 1
+            fi
+          done
+          echo "ELF/ABI 校验通过：ELF64 / DYN / AArch64 / 三个导出符号齐备"
           cp "$SO" out/
           for f in qixue/rust-probe/rust_test.log qixue/rust-probe/ndk_build.log rust_env.txt; do
             if [ ! -f "$f" ]; then
