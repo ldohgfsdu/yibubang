@@ -6,31 +6,23 @@
 //
 // 报告中 fake / real 分开统计，不混报。
 import 'package:flutter_test/flutter_test.dart';
-import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:yibubang/core/qixue/qixue_answer_flow.dart';
 import 'package:yibubang/core/qixue/qixue_bridge.dart';
-import 'package:yibubang/core/qixue/qixue_store.dart';
 
 import 'qixue_fake_core.dart';
+import 'qixue_test_env.dart';
 
 const key = QuestionKeyDto(system: '合成-生物化学', optionCount: 4, answerIndex: 1);
 
-Future<QixueAnswerFlow> flowWith(QixueCore? core) async {
-  databaseFactory = databaseFactoryFfi;
-  final db = await databaseFactory.openDatabase(
-    inMemoryDatabasePath,
-    options: OpenDatabaseOptions(version: QixueStore.schemaVersion, onCreate: QixueStore.createSchema),
-  );
-  return QixueAnswerFlow(store: QixueStore.forTesting(db), bridge: core);
-}
-
 void main() {
+  setUpAll(initSqflite);
+
   // ============================================================
   // fake：CI 必跑
   // ============================================================
   group('fake', () {
     test('T1 正确作答 → committed / 允许反馈 / 无复测任务', () async {
-      final flow = await flowWith(FakeCore());
+      final flow = await freshFlow(FakeCore());
       final r = await flow.submit(
         learnerId: 'demo',
         itemId: 'a',
@@ -48,7 +40,7 @@ void main() {
     });
 
     test('T2 错误作答 → committed / 24h 复测 / WRONG', () async {
-      final flow = await flowWith(FakeCore());
+      final flow = await freshFlow(FakeCore());
       final r = await flow.submit(
         learnerId: 'demo',
         itemId: 'a',
@@ -65,7 +57,7 @@ void main() {
     });
 
     test('T3 蒙对 → committed / 复测 / GUESS', () async {
-      final flow = await flowWith(FakeCore());
+      final flow = await freshFlow(FakeCore());
       final r = await flow.submit(
         learnerId: 'demo',
         itemId: 'a',
@@ -82,7 +74,7 @@ void main() {
     });
 
     test('T4 重复提交 → duplicate / 不新增记录', () async {
-      final flow = await flowWith(FakeCore());
+      final flow = await freshFlow(FakeCore());
       const eid = 'e-dup';
       await flow.submit(
         learnerId: 'demo',
@@ -110,7 +102,7 @@ void main() {
     });
 
     test('T5 同 ID 异内容 → conflict / 原记录不变 / 无反馈', () async {
-      final flow = await flowWith(FakeCore());
+      final flow = await freshFlow(FakeCore());
       const eid = 'e-conflict';
       await flow.submit(
         learnerId: 'demo',
@@ -141,7 +133,7 @@ void main() {
     });
 
     test('T5b 同 ID 但 confidence 不同也算 conflict（完整内容比较）', () async {
-      final flow = await flowWith(FakeCore());
+      final flow = await freshFlow(FakeCore());
       const eid = 'e-conf-conf';
       await flow.submit(
         learnerId: 'demo',
@@ -167,7 +159,7 @@ void main() {
     });
 
     test('T6 Core 不可用 → core_unavailable / 阻断 / 不写库 / 保留草稿', () async {
-      final flow = await flowWith(null);
+      final flow = await freshFlow(null);
       final r = await flow.submit(
         learnerId: 'demo',
         itemId: 'a',
@@ -185,7 +177,7 @@ void main() {
     });
 
     test('T7 非法空响应 → rejected / 不写库', () async {
-      final flow = await flowWith(FakeCore());
+      final flow = await freshFlow(FakeCore());
       final r = await flow.submit(
         learnerId: 'demo',
         itemId: 'a',
@@ -201,7 +193,7 @@ void main() {
     });
 
     test('T8 自信度缺省 → unknown', () async {
-      final flow = await flowWith(FakeCore());
+      final flow = await freshFlow(FakeCore());
       final r = await flow.submit(
         learnerId: 'demo',
         itemId: 'c',
@@ -246,7 +238,7 @@ void main() {
         markTestSkipped('真实 Core 不可用：UNRUN');
         return;
       }
-      final flow = await flowWith(bridge);
+      final flow = await freshFlow(bridge);
       final r = await flow.submit(
         learnerId: 'demo',
         itemId: 'a',
@@ -266,7 +258,7 @@ void main() {
         markTestSkipped('真实 Core 不可用：UNRUN');
         return;
       }
-      final flow = await flowWith(bridge);
+      final flow = await freshFlow(bridge);
       final r = await flow.submit(
         learnerId: 'demo',
         itemId: 'a',

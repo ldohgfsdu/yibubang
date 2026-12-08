@@ -2,31 +2,21 @@
 //
 // 全部使用 FakeCore 实际执行流程（CI 必跑）
 // 真实 FFI 见 qixue_answer_flow_test.dart 的 group('real')，无 .so 时 skip
-import 'dart:io';
-
 import 'package:flutter_test/flutter_test.dart';
-import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:yibubang/core/qixue/qixue_answer_flow.dart';
 import 'package:yibubang/core/qixue/qixue_bridge.dart';
 import 'package:yibubang/core/qixue/qixue_store.dart';
 
 import 'qixue_fake_core.dart';
+import 'qixue_test_env.dart';
 
 const key = QuestionKeyDto(system: '合成', optionCount: 4, answerIndex: 1);
 
-Future<QixueAnswerFlow> flowWith(QixueCore? core, {Database? reuseDb}) async {
-  databaseFactory = databaseFactoryFfi;
-  final db = reuseDb ??
-      await databaseFactory.openDatabase(
-        inMemoryDatabasePath,
-        options: OpenDatabaseOptions(version: QixueStore.schemaVersion, onCreate: QixueStore.createSchema),
-      );
-  return QixueAnswerFlow(store: QixueStore.forTesting(db), bridge: core);
-}
-
 void main() {
+  setUpAll(initSqflite);
+
   test('T9 正确 + uncertain → 复测 + UNCERTAIN', () async {
-    final flow = await flowWith(FakeCore());
+    final flow = await freshFlow(FakeCore());
     final r = await flow.submit(
       learnerId: 'demo',
       itemId: 'a',
@@ -44,7 +34,7 @@ void main() {
 
   test('T10 并发相同 ID 相同内容 → 一笔 committed，其余 duplicate', () async {
     final core = FakeCore();
-    final flow = await flowWith(core);
+    final flow = await freshFlow(core);
     const eid = 'e-concurrent-same';
     final results = await Future.wait([
       flow.submit(
@@ -62,7 +52,7 @@ void main() {
   });
 
   test('T11 并发同 ID 异内容 → 一笔 committed，其余 conflict', () async {
-    final flow = await flowWith(FakeCore());
+    final flow = await freshFlow(FakeCore());
     const eid = 'e-concurrent-diff';
     final results = await Future.wait([
       flow.submit(
@@ -81,7 +71,7 @@ void main() {
 
   test('T12 并发不同 ID → 两条都保留，投影等于确定性重放', () async {
     final core = FakeCore();
-    final flow = await flowWith(core);
+    final flow = await freshFlow(core);
     await Future.wait([
       flow.submit(
           learnerId: 'demo', itemId: 'a', itemVersion: '1', response: '1',
@@ -118,7 +108,7 @@ void main() {
 
   test('T13a 投影计算失败 → 整笔回滚，事件不落库', () async {
     final core = FakeCore(failOnProject: true);
-    final flow = await flowWith(core);
+    final flow = await freshFlow(core);
     final r = await flow.submit(
       learnerId: 'demo', itemId: 'a', itemVersion: '1', response: '1',
       confidence: Confidence.certain, questionKey: key, occurredAtMs: 1000,
@@ -129,7 +119,7 @@ void main() {
   });
 
   test('T13b 投影写库失败 → 整笔回滚（删表制造写失败）', () async {
-    final flow = await flowWith(FakeCore());
+    final flow = await freshFlow(FakeCore());
     // 删掉投影表，让 upsertProjection 抛异常
     await flow.store.db.execute('DROP TABLE qx_projection');
     final r = await flow.submit(
@@ -141,17 +131,11 @@ void main() {
     expect(await flow.store.countAttempts(), 0, reason: '投影写失败必须回滚事件写入');
   });
 
-  test('T14 关闭重开库后同 ID 重试 → duplicate + 恢复反馈 + 事件数不变', () async {
-    databaseFactory = databaseFactoryFfi;
-    final path = '${Directory.systemTemp.path}/qixue_t14_${DateTime.now().microsecondsSinceEpoch}.db';
+  test('T14 关闭重开库后同 ID 重试 → duplicate + 恢复原始反馈 + 事件数不变', () async {
     final core = FakeCore();
+    final (store1, path) = await freshStoreWithPath(tag: 't14');
+    final flow1 = QixueAnswerFlow(store: store1, bridge: core);
 
-    // 第一次：写入
-    var db = await databaseFactory.openDatabase(
-      path,
-      options: OpenDatabaseOptions(version: QixueStore.schemaVersion, onCreate: QixueStore.createSchema),
-    );
-    final flow1 = await flowWith(core, reuseDb: db);
     const eid = 'e-restart';
     final first = await flow1.submit(
       learnerId: 'demo', itemId: 'a', itemVersion: '1', response: '1',
@@ -159,34 +143,27 @@ void main() {
     );
     expect(first.status, 'committed');
     expect(first.reviewReason, 'GUESS');
-    final countAfterFirst = await flow1.store.countAttempts();
-    await db.close();
+    final countAfterFirst = await store1.countAttempts();
+    await store1.close();
 
     // 重新打开同一文件（模拟进程重启）
-    db = await databaseFactory.openDatabase(
-      path,
-      options: OpenDatabaseOptions(version: QixueStore.schemaVersion, onCreate: QixueStore.createSchema),
-    );
-    final flow2 = await flowWith(core, reuseDb: db);
+    final store2 = await reopenStore(path);
+    final flow2 = QixueAnswerFlow(store: store2, bridge: core);
     final retry = await flow2.submit(
       learnerId: 'demo', itemId: 'a', itemVersion: '1', response: '1',
       confidence: Confidence.guess, questionKey: key, occurredAtMs: 1000, eventId: eid,
     );
     expect(retry.status, 'duplicate');
     expect(retry.allowFeedback, isTrue, reason: '已可靠提交的历史事件可恢复反馈');
-    // 必须恢复原始事件的反馈
     expect(retry.correct, first.correct, reason: 'correct 与原始一致');
     expect(retry.payloadHash, first.payloadHash, reason: 'payloadHash 与原始一致');
     expect(retry.reviewReason, first.reviewReason, reason: '原始任务原因一致');
-    expect(await flow2.store.countAttempts(), countAfterFirst,
-        reason: '重试不新增事件');
-
-    await db.close();
-    File(path).deleteSync();
+    expect(await store2.countAttempts(), countAfterFirst, reason: '重试不新增事件');
+    await store2.close();
   });
 
   test('T15a FFI 抛异常 → 阻断 + 保留草稿 + 不写库', () async {
-    final flow = await flowWith(FakeCore(failOnSubmit: true));
+    final flow = await freshFlow(FakeCore(failOnSubmit: true));
     final r = await flow.submit(
       learnerId: 'demo', itemId: 'a', itemVersion: '1', response: '1',
       confidence: Confidence.certain, questionKey: key, occurredAtMs: 1000,
@@ -198,7 +175,7 @@ void main() {
   });
 
   test('T15b 未知 verdict → 一律拒绝', () async {
-    final flow = await flowWith(FakeCore(forceOutcome: 'WEIRD_STATE'));
+    final flow = await freshFlow(FakeCore(forceOutcome: 'WEIRD_STATE'));
     final r = await flow.submit(
       learnerId: 'demo', itemId: 'a', itemVersion: '1', response: '1',
       confidence: Confidence.certain, questionKey: key, occurredAtMs: 1000,
@@ -209,7 +186,7 @@ void main() {
   });
 
   test('T16 合成库表结构隔离（不证明真实旧库备份/同步安全）', () async {
-    final flow = await flowWith(FakeCore());
+    final flow = await freshFlow(FakeCore());
     await flow.submit(
       learnerId: 'demo', itemId: 'a', itemVersion: '1', response: '1',
       confidence: Confidence.certain, questionKey: key, occurredAtMs: 1000,
@@ -224,7 +201,7 @@ void main() {
   });
 
   test('T17 学习者隔离：不同 learner 的同题事件互不干扰', () async {
-    final flow = await flowWith(FakeCore());
+    final flow = await freshFlow(FakeCore());
     await flow.submit(
       learnerId: 'A', itemId: 'a', itemVersion: '1', response: '1',
       confidence: Confidence.certain, questionKey: key, occurredAtMs: 1000, eventId: 'eA',
@@ -241,7 +218,7 @@ void main() {
   });
 
   test('T18 sandbox 隔离：sandbox 事件不进入非 sandbox 投影', () async {
-    final flow = await flowWith(FakeCore());
+    final flow = await freshFlow(FakeCore());
     await flow.submit(
       learnerId: 'demo', itemId: 'a', itemVersion: '1', response: '1',
       confidence: Confidence.certain, questionKey: key, occurredAtMs: 1000,
@@ -267,7 +244,7 @@ void main() {
 
 void _extraScopeTests() {
   test('T19 同题不同版本隔离：v1 与 v2 的投影互不影响', () async {
-    final flow = await flowWith(FakeCore());
+    final flow = await freshFlow(FakeCore());
     await flow.submit(
       learnerId: 'demo', itemId: 'a', itemVersion: '1', response: '1',
       confidence: Confidence.certain, questionKey: key, occurredAtMs: 1000, eventId: 'e-v1',
@@ -292,7 +269,7 @@ void _extraScopeTests() {
   });
 
   test('T20 verdict ok=false 但 outcome=COMMITTED → 拒绝', () async {
-    final flow = await flowWith(_BadVerdictCore(ok: false, outcome: 'COMMITTED'));
+    final flow = await freshFlow(_BadVerdictCore(ok: false, outcome: 'COMMITTED'));
     final r = await flow.submit(
       learnerId: 'demo', itemId: 'a', itemVersion: '1', response: '1',
       confidence: Confidence.certain, questionKey: key, occurredAtMs: 1000,
@@ -303,7 +280,7 @@ void _extraScopeTests() {
   });
 
   test('T21 eventId 不匹配 → 拒绝', () async {
-    final flow = await flowWith(_BadVerdictCore(eventIdOverride: 'wrong-id'));
+    final flow = await freshFlow(_BadVerdictCore(eventIdOverride: 'wrong-id'));
     final r = await flow.submit(
       learnerId: 'demo', itemId: 'a', itemVersion: '1', response: '1',
       confidence: Confidence.certain, questionKey: key, occurredAtMs: 1000,
@@ -313,7 +290,7 @@ void _extraScopeTests() {
   });
 
   test('T22 COMMITTED 但 payloadHash 为空 → 拒绝', () async {
-    final flow = await flowWith(_BadVerdictCore(emptyHash: true));
+    final flow = await freshFlow(_BadVerdictCore(emptyHash: true));
     final r = await flow.submit(
       learnerId: 'demo', itemId: 'a', itemVersion: '1', response: '1',
       confidence: Confidence.certain, questionKey: key, occurredAtMs: 1000,
@@ -323,7 +300,7 @@ void _extraScopeTests() {
   });
 
   test('T23 Core 返回 CONFLICT → 阻断且不写库', () async {
-    final flow = await flowWith(_BadVerdictCore(outcome: 'CONFLICT'));
+    final flow = await freshFlow(_BadVerdictCore(outcome: 'CONFLICT'));
     final r = await flow.submit(
       learnerId: 'demo', itemId: 'a', itemVersion: '1', response: '1',
       confidence: Confidence.certain, questionKey: key, occurredAtMs: 1000,
@@ -334,7 +311,7 @@ void _extraScopeTests() {
   });
 
   test('T24 Core 返回 DUPLICATE 但库中无事件 → 拒绝', () async {
-    final flow = await flowWith(_BadVerdictCore(outcome: 'DUPLICATE'));
+    final flow = await freshFlow(_BadVerdictCore(outcome: 'DUPLICATE'));
     final r = await flow.submit(
       learnerId: 'demo', itemId: 'a', itemVersion: '1', response: '1',
       confidence: Confidence.certain, questionKey: key, occurredAtMs: 1000,
@@ -346,7 +323,7 @@ void _extraScopeTests() {
   });
 
   test('T25 evaluated.correct 非布尔 → 回滚且无反馈', () async {
-    final flow = await flowWith(_BadVerdictCore(badCorrect: true));
+    final flow = await freshFlow(_BadVerdictCore(badCorrect: true));
     final r = await flow.submit(
       learnerId: 'demo', itemId: 'a', itemVersion: '1', response: '1',
       confidence: Confidence.certain, questionKey: key, occurredAtMs: 1000,
