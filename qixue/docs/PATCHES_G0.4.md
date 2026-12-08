@@ -1,39 +1,57 @@
 # PATCHES — G0.4 对上游文件的修改登记
 
-基准：上游 `a28e45f`（医不帮 v2.2.6）
+基准：上游 `a28e45fa31e407ae511f4f5a70f622ed037d92c7`（医不帮 v2.2.6+216）
 奇学分支：`main`
 记录规则：每处上游文件改动必须能单独 revert，并说明为何不能走扩展点。
+
+统计口径：`git diff --numstat a28e45f..HEAD -- lib/ test/`
+总量：22 文件，+3421 / -9
 
 ---
 
 ## 分类总览
 
-| 类别 | 说明 |
-|---|---|
-| **直接复用** | 未改动，仅调用 |
-| **局部扩展** | 在既有文件内新增最小分支/枚举值 |
-| **必须新增** | 新增文件（不影响上游行为） |
+| 类别 | 文件数 | 说明 |
+|---|---|---|
+| **必须新增** | 8（lib）+ 6（test） | 新增文件，不影响上游行为 |
+| **局部扩展** | 8 | 在既有文件内新增最小分支/枚举值/方法 |
+| **直接复用** | — | 未改动，仅调用 |
 
 ---
 
-## 一、必须新增（5 个文件，全部在 `lib/core/qixue/`）
+## 一、必须新增 · 运行时代码（`lib/core/qixue/`，8 个）
 
-| 文件 | 行数 | 作用 | 为何不能复用 |
+| 文件 | +行 | 作用 | 为何不能复用 |
 |---|---|---|---|
-| `qixue_bridge.dart` | ~160 | Dart ↔ Rust C ABI | 无既有 FFI 业务桥接层 |
-| `qixue_store.dart` | ~170 | 独立 `qixue.db`（schema v2，四元组主键） | 上游 user_data 表结构无法承载权威事件+投影 |
-| `qixue_answer_flow.dart` | ~460 | 唯一事务协调点 | 上游 `DailyReviewService` 走 SM-2/FSRS，语义不兼容 |
-| `qixue_session.dart` | ~90 | 引擎选择与会话单例 | 上游无「按设置切换引擎」的会话层 |
-| `qixue_answer_panel.dart` | ~250 | 奇学作答 UI（自信度 + 提交门禁） | 上游选项组件在选中瞬间即揭晓答案，无法满足「提交成功后才反馈」 |
+| `qixue_bridge.dart` | 180 | Dart ↔ Rust C ABI（`qx_abi_version` / `qx_attempt_submit` / `qx_project` / `qx_free`），JSON 进出，`_call` 带 try/finally 释放 | 上游无 FFI 业务桥接层 |
+| `qixue_store.dart` | 178 | 独立 `qixue.db`（schema v2），四元组主键 `(learner_id, item_id, item_version, sandbox)`，v1→v2 迁移只重建投影表 | 上游 `user_data.sqlite` 表结构无法承载「权威事件 + 投影」双写 |
+| `qixue_answer_flow.dart` | 512 | 唯一事务协调点：事务内最终幂等裁决（比较完整字段）、按 scope 过滤事件、用 `evaluated` 取本次判分、verdict 六项校验、`_AbortTx` 区分 conflict / duplicate_without_record | 上游 `DailyReviewService` 走 SM-2/FSRS，语义不兼容 |
+| `qixue_draft.dart` | 75 | 统一草稿：`eventId` / `response` / `confidence` / `occurredAtMs` 冻结后不可变 | 上游无「同题未提交前冻结答案」的概念 |
+| `qixue_answer_codec.dart` | 77 | 统一编解码：字母 key → 索引串（`ACD` → `023`）、反向 decode、`answerIndices`、`isValidEncoded` | 无既有编码层；历史上因拼原始 key 导致 Core 判分全挂 |
+| `qixue_session.dart` | 74 | 引擎选择与会话单例；Core 不可用时不降级 | 上游无「按设置切换引擎」的会话层 |
+| `qixue_answer_panel.dart` | 313 | 奇学作答 UI（自信度四档 + 提交门禁 + 提交后反馈） | 上游选项组件在选中瞬间即揭晓答案，无法满足「提交成功后才反馈」 |
+| `qixue_task_repository.dart` | 92 | 只读查 `qixue.db` 到期任务与任务总量 | 上游 `SpacedReviewRepository` 读的是 SM-2/FSRS 表 |
 
-## 二、局部扩展（3 个上游文件）
+## 二、必须新增 · 测试（`test/`，6 个）
 
-### P-001 · `lib/services/spaced_repetition_engine.dart`
+| 文件 | +行 | 覆盖面 |
+|---|---|---|
+| `qixue_test_env.dart` | 86 | 每用例独立临时库 + `addTearDown`（修复共享 `inMemoryDatabasePath` 导致的 20 项污染） |
+| `qixue_fake_core.dart` | 124 | Fake Core：可配置 `answerIndex`，模拟 committed / duplicate / conflict |
+| `qixue_answer_flow_test.dart` | 276 | T1–T8 + T5b（fake 组）、R1–R3（real 组，无 `.so` 时 skip） |
+| `qixue_answer_flow_extra_test.dart` | 394 | T9–T25（幂等、冲突、scope 隔离、版本隔离、事务回滚） |
+| `qixue_migration_test.dart` | 214 | M1 / M2（schema v1→v2 迁移、投影表重建、事件表保留） |
+| `qixue_codec_contract_test.dart` | 188 | **跨语言编码契约**：C1–C9（Dart 编码）、R1–R7（真实 Core 判分，CI 无 `.so` 时 skip）、F1–F2（fake 流程） |
+
+---
+
+## 三、局部扩展（8 个上游文件，逐条可 revert）
+
+### P-001 · `lib/services/spaced_repetition_engine.dart` — +20 / -1
 
 | 项 | 内容 |
 |---|---|
-| 改动 | 枚举 `SpacedAlgorithmType` 增加 `qixue`；`label`/`description`/`fromString` 各加一支；`evaluateRating` 入口加奇学短路 |
-| 行数 | +18 / -2 |
+| 改动 | 枚举 `SpacedAlgorithmType` 增加 `qixue`；`label` / `description` / `fromString` 各加一支；`evaluateRating` 入口加奇学短路 |
 | 理由 | 设置项「记忆复习调度算法」直接复用该枚举，不另建引擎注册表 |
 | 回滚 | 删除 `qixue` 枚举值与三处 match 分支、`evaluateRating` 的短路 |
 | 安全性 | 奇学模式下 `evaluateRating` 直接返回原 item，不产生 SM-2/FSRS 派生值 |
@@ -45,38 +63,80 @@ if (algorithmType == SpacedAlgorithmType.qixue) {
 }
 ```
 
-### P-002 · `lib/screens/settings_page.dart`
+### P-002 · `lib/screens/settings_page.dart` — +20 / -3
 
 | 项 | 内容 |
 |---|---|
 | 改动 | ① 显示值 `switch` 增加 `'qixue' => '奇学'`；② 算法弹窗新增一个 `RadioListTile`（value: `'qixue'`） |
-| 行数 | +18 / -3 |
 | 理由 | 保留原设置项名称「记忆复习调度算法」与原列表，只加一项 |
 | 回滚 | 删除新增的 RadioListTile 与 switch 分支 |
-| 兼容 | SM-2 / FSRS Lite 原值（`'sm2'` / `'fsrs_lite'`）与默认值不变，旧安装行为不变 |
+| 兼容 | `'sm2'` / `'fsrs_lite'` 原值与默认值不变，旧安装行为不变 |
 
-### P-003 · `lib/screens/question_detail/question_options_view.dart`
+### P-003 · `lib/screens/question_detail/question_options_view.dart` — +46 / -0
 
 | 项 | 内容 |
 |---|---|
 | 改动 | ① 顶部加 2 个 import；② State 增加 `_qixueMode` / `_qixueModeLoaded` 与 `_loadQixueMode()`；③ `build` 在 `_buildCheckableOptions` 前插入奇学分流 |
-| 行数 | +35 / -0 |
 | 理由 | 复用原题目页与选项区，只在奇学模式下替换为带提交门禁的面板 |
 | 回滚 | 删除 import、两个字段、`_loadQixueMode` 与 build 内的 if 分支 |
 | 隔离 | 非奇学模式下完全走原 `_buildCheckableOptions`，行为不变 |
 
-### P-004 · `lib/screens/question_detail/question_detail_controller.dart`
+### P-004 · `lib/screens/question_detail/question_detail_controller.dart` — +102 / -0
 
 | 项 | 内容 |
 |---|---|
-| 改动 | 新增 `markQixueCommitted(...)` 方法（约 +33 行），插在 `submitCurrentAnswer` 之前 |
-| 理由 | Core 判定成功后，把结果落到既有 `user_data` 结构，让原解析/统计/复习入口继续工作 |
+| 改动 | 新增三处：`markQixueCommitted(...)`（接收 outcome + rawResponse 落库）、`shouldHideAnswerInQixue(q)`、`qixueTaskIdFor(q)` |
+| 理由 | Core 判定成功后把结果落到既有 `user_data` 结构，让原解析/统计/复习入口继续工作；同时提供答案暴露门禁与任务 ID 映射 |
+| 回滚 | 删除三个方法 |
+| 不重复判分 | `markQixueCommitted` 只用 `sortString(lastAnswer) == sortString(correctAns)` 复算一次用于写 status，**判分结论以 Rust Core 为准** |
+
+### P-005 · `lib/screens/question_detail/question_page_item.dart` — +6 / -0
+
+| 项 | 内容 |
+|---|---|
+| 改动 | 在 `build` 的「正常题目展示」分支前插入门禁：`shouldHideAnswerInQixue(q)` 为真时直接 `return _buildUnansweredView(context)` |
+| 理由 | 奇学模式下未完成提交前，禁止答案/解析通过任何路径暴露（含背题模式 `mode == 3` 与已答题） |
+| 回滚 | 删除该 6 行 if 块 |
+| 位置 | 必须在 `if (mode == 3)` 之前的入口处，否则背题模式会绕过 |
+
+```dart
+// 奇学门禁：未完成奇学提交前，禁止任何答案/解析暴露（含背题模式与已答题）
+if (widget.controller.shouldHideAnswerInQixue(q)) {
+  return _buildUnansweredView(context);
+}
+```
+
+### P-006 · `lib/screens/daily_review_page.dart` — +268 / -1
+
+| 项 | 内容 |
+|---|---|
+| 改动 | ① 新增状态 `_qixueMode` / `_qixueBusy` / `_qixueError` / `_qixueTaskIds`；② 加载时奇学走 `QixueTaskRepository.dueTasks` + `buildQixueDueSession`；③ 新增 `_submitQixue(confidence)`（编码 → 冻结草稿 → Core 提交 → 校验 verdict）；④ 新增 `_advanceAfterQixue`（核验任务真实消费后才进下一题）；⑤ 奇学模式下隐藏原四档评级按钮；⑥ 多选改为切换式选中 |
+| 理由 | 原页面以 `SpacedReviewItem` 为队列源、以四档评级为交互，奇学需要「到期队列来自投影 + 提交后由 Core 重调度」 |
+| 回滚 | 删除四个字段、奇学分支、`_submitQixue`、`_advanceAfterQixue`、评级按钮的 if 包裹 |
+| 隔离 | `_qixueMode == false` 时全部走原逻辑 |
+
+### P-007 · `lib/screens/daily_plan_page.dart` — +119 / -4
+
+| 项 | 内容 |
+|---|---|
+| 改动 | ① 新增 `_qixueMode` / `_qixueDueCount` / `_qixueTotalTasks`；② 奇学模式下改用 `QixueTaskRepository` 统计（不再调 `getTodaySummary`）；③ 新增 `_buildQixuePlanCard` 与 `_startQixueSession` |
+| 理由 | 计划页必须与到期队列同源，否则卡片数字与实际可做题目不一致 |
+| 回滚 | 删除三个字段、奇学统计分支、两个方法 |
+| 一致性 | 到期数与 `daily_review_page` 用同一个 `dueTasks('local')` 查询，不各算一套 |
+
+### P-008 · `lib/services/daily_review_service.dart` — +57 / -0
+
+| 项 | 内容 |
+|---|---|
+| 改动 | 新增 `buildQixueDueSession({plan, dueItemIds, ...})`：按 `dueItemIds` 批量装载题目（`ChunkedQueryExecutor` 分块 500）与 `UserQuestion`，组装 `DailyReviewSession`，`newQueue` 恒空 |
+| 理由 | 复用既有题库装载与 `DailyReviewSession` 结构，只替换队列来源 |
 | 回滚 | 删除该方法 |
-| 不重复判分 | 方法内只用 `sortString(lastAnswer) == sortString(correctAns)` 复算一次用于写入 status，**判分结论以 Rust Core 为准** |
+| 不写调度 | 方法内不产生任何调度状态，调度由 Core 在作答时产出 |
+| 原路径不变 | 4 个 `saveItem` 调用点未动，奇学不经过 `buildDailySession` |
 
 ---
 
-## 三、直接复用（未改动）
+## 四、直接复用（未改动）
 
 | 能力 | 复用点 |
 |---|---|
@@ -87,27 +147,32 @@ if (algorithmType == SpacedAlgorithmType.qixue) {
 | AI 搜索 | `ai_search_page.dart`、`ai_search_client.dart` |
 | 笔记/收藏 | `note_service.dart`、`question_note_view.dart` |
 | 主题/Monet | `theme_controller.dart`、`system_theme` |
-| 每日计划/复习入口 | `daily_plan_page.dart`、`daily_review_page.dart` |
 | 选项解析 | `QuestionDetailController.getOptionJson` |
+| 分块查询 | `ChunkedQueryExecutor` |
 
 ---
 
-## 四、未改动的关键路径（保持原行为）
+## 五、未改动的关键路径（保持原行为）
 
-- `lib/services/daily_review_service.dart`（4 个 `saveItem` 调用点）— 奇学不经过此处
 - `lib/db/cloud_outbox.dart` — 同步不触碰 `qixue.db`
 - `lib/db/data_transfer.dart` — 备份恢复不触碰 `qixue.db`
 - `lib/repositories/spaced_review_repository.dart` — 奇学不写 `SpacedReviewItem`
+- `lib/services/daily_review_service.dart` 的 4 个 `saveItem` 调用点
+- 所有 SM-2 / FSRS Lite 算法实现与默认值
 
 ---
 
-## 五、上游合并风险
+## 六、上游合并风险
 
 | 文件 | 冲突概率 | 说明 |
 |---|---|---|
-| `spaced_repetition_engine.dart` | 中 | 枚举与 match 是热点，上游改算法时易冲突 |
-| `settings_page.dart` | 中 | 设置项密集 |
 | `question_options_view.dart` | 高 | 作答交互热点 |
 | `question_detail_controller.dart` | 高 | 同上 |
+| `daily_review_page.dart` | 高 | +268 行，页面结构密集 |
+| `daily_plan_page.dart` | 中 | 计划卡片区 |
+| `spaced_repetition_engine.dart` | 中 | 枚举与 match 是热点，上游改算法时易冲突 |
+| `settings_page.dart` | 中 | 设置项密集 |
+| `question_page_item.dart` | 低 | 仅 6 行入口门禁 |
+| `daily_review_service.dart` | 低 | 纯新增方法 |
 
 处置：合并时按 `SYNC_POLICY.md` 第三节，登记过的修改优先保留，未登记的一律 revert。
