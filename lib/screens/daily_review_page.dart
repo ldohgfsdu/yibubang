@@ -15,6 +15,7 @@ import '../models/spaced_review_item.dart';
 import '../screens/question_detail_page.dart';
 import '../screens/question_detail/question_detail_controller.dart';
 import '../screens/settings_page.dart';
+import '../core/qixue/qixue_answer_codec.dart';
 import '../core/qixue/qixue_answer_flow.dart';
 import '../core/qixue/qixue_draft.dart';
 import '../core/qixue/qixue_session.dart';
@@ -294,21 +295,13 @@ class _DailyReviewPageState extends State<DailyReviewPage> {
     final q = item?.question;
     if (item == null || q == null || _qixueBusy) return;
 
-    // 编码为索引串（与 Core parse_index_set 一致）："A","C","D" → "023"
-    final opts0 = QuestionDetailController.getOptionJson(q);
-    int idxOf(String key) {
-      final k = key.toUpperCase();
-      for (var i = 0; i < opts0.length; i++) {
-        if ((opts0[i]['key'] as String? ?? '').toUpperCase() == k) return i;
-      }
-      return -1;
-    }
-
+    // 编码委托统一 codec：字母 → 索引串（"A","C","D" → "023"）
+    final opts0 = QuestionDetailController.getOptionJson(q)
+        .cast<Map<String, dynamic>>();
     final picked = _selectedOptions.isNotEmpty
         ? (_selectedOptions.toList()..sort())
         : [if (_selectedOption != null) _selectedOption!];
-    final idxList = picked.map(idxOf).where((i) => i >= 0).toList()..sort();
-    final response = idxList.join();
+    final response = QixueAnswerCodec.encode(opts0, picked);
     if (response.isEmpty) {
       setState(() => _qixueError = '请先选择答案');
       return;
@@ -338,15 +331,10 @@ class _DailyReviewPageState extends State<DailyReviewPage> {
       _qixueError = null;
     });
 
-    final opts = QuestionDetailController.getOptionJson(q);
-    final ansRaw = (q.answer ?? '').trim().toUpperCase();
-    final ansKeys = ansRaw.split('').where((c) => c.trim().isNotEmpty).toSet();
-    final answerIndices = <int>[];
-    for (var i = 0; i < opts.length; i++) {
-      final k = (opts[i]['key'] as String? ?? '').toUpperCase();
-      if (ansKeys.contains(k)) answerIndices.add(i);
-    }
-    answerIndices.sort();
+    final opts = QuestionDetailController.getOptionJson(q)
+        .cast<Map<String, dynamic>>();
+    final answerIndices =
+        QixueAnswerCodec.answerIndices(opts, q.answer ?? '');
     final isMulti = _isMultiChoice(q);
 
     final outcome = await flow.submit(

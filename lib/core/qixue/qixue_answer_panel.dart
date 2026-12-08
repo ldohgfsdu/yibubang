@@ -12,6 +12,7 @@ import 'package:flutter/material.dart';
 
 import '../../models/question.dart';
 import '../../screens/question_detail/question_detail_controller.dart';
+import 'qixue_answer_codec.dart';
 import 'qixue_answer_flow.dart';
 import 'qixue_draft.dart';
 import 'qixue_session.dart';
@@ -60,19 +61,9 @@ class _QixueAnswerPanelState extends State<QixueAnswerPanel> {
 
   int get _optionCount => _opts.length;
 
-  /// 标准答案的选项索引集合（多选完整集合 / 单选单值）
-  List<int> get _answerIndices {
-    final raw = (widget.question.answer ?? '').trim().toUpperCase();
-    if (raw.isEmpty) return const [];
-    final keys = raw.split('').where((c) => c.trim().isNotEmpty).toSet();
-    final out = <int>[];
-    for (var i = 0; i < _opts.length; i++) {
-      final k = (_opts[i]['key'] as String? ?? '').toUpperCase();
-      if (keys.contains(k)) out.add(i);
-    }
-    out.sort();
-    return out;
-  }
+  /// 标准答案的选项索引集合（委托 codec）
+  List<int> get _answerIndices =>
+      QixueAnswerCodec.answerIndices(_opts, widget.question.answer ?? '');
 
   int get _answerIndex {
     final idx = _answerIndices;
@@ -85,24 +76,8 @@ class _QixueAnswerPanelState extends State<QixueAnswerPanel> {
     return (cid == null || cid.isEmpty) ? '未分类' : cid;
   }
 
-  /// 选项 key（"A"）→ 选项索引（0）
-  int _indexOfKey(String key) {
-    final k = key.toUpperCase();
-    for (var i = 0; i < _opts.length; i++) {
-      if ((_opts[i]['key'] as String? ?? '').toUpperCase() == k) return i;
-    }
-    return -1;
-  }
-
-  /// 答案编码：必须与 Core QuestionKey.grade 的解析格式一致
-  ///   - Core 用 parse_index_set()，只接受数字字符，按索引比对
-  ///   - 单选："A" → "0"
-  ///   - 多选："A","C","D" → "023"（索引升序）
-  /// 传原始 key（"ACD"）会让 Core 解析失败返回 None，导致事件被跳过。
-  String get _encodedResponse {
-    final idx = _selected.map(_indexOfKey).where((i) => i >= 0).toList()..sort();
-    return idx.join();
-  }
+  /// 答案编码：委托给统一 codec，禁止本地实现
+  String get _encodedResponse => QixueAnswerCodec.encode(_opts, _selected);
 
   void _toggle(String key) {
     if (_busy || _committed) return;
