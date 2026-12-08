@@ -316,10 +316,16 @@ void _extraScopeTests() {
       learnerId: 'demo', itemId: 'a', itemVersion: '1', response: '1',
       confidence: Confidence.certain, questionKey: key, occurredAtMs: 1000,
     );
-    // verdict DUPLICATE 但事务内查无记录 → 会继续写入新事件（视为新提交）
-    // 若 Core 说重复而库中无，说明状态不一致，必须拒绝
+    // 最终幂等裁决以 SQLite 实际事件为准：Core 报重复但库中无 → 拒绝
+    expect(r.status, 'rejected');
     expect(r.allowFeedback, isFalse,
         reason: 'Core 报重复但库中无事件，不得给反馈');
+    expect(r.draft, isNotNull, reason: '拒绝后必须保留草稿');
+    // 拒绝后事件、投影、任务均无变化
+    expect(await flow.store.countAttempts(), 0, reason: '不得写入事件');
+    final proj = await flow.store.findProjection(const QixueScope(
+        learnerId: 'demo', itemId: 'a', itemVersion: '1', sandbox: true));
+    expect(proj, isNull, reason: '不得写入投影');
   });
 
   test('T25 evaluated.correct 非布尔 → 回滚且无反馈', () async {

@@ -260,6 +260,12 @@ class QixueAnswerFlow {
         final same = await txn.query('qx_attempt',
             where: 'event_id = ?', whereArgs: [eid], limit: 1);
 
+        // 最终幂等裁决以 SQLite 实际持久化的事件为准。
+        // Core 报 DUPLICATE 但库中查无此事件 → 状态不一致，拒绝提交。
+        if (same.isEmpty && verdict.isDuplicate) {
+          throw _AbortTx('duplicate_without_record');
+        }
+
         if (same.isNotEmpty) {
           final row = same.first;
           final identical = row['learner_id'] == learnerId &&
@@ -412,13 +418,29 @@ class QixueAnswerFlow {
         await store.setMeta(txn, 'last_event_id', eid);
       });
     } on _AbortTx catch (e) {
+      if (e.reason == 'conflict') {
+        return SubmitOutcome(
+          status: 'conflict',
+          allowFeedback: false,
+          eventId: eid,
+          message: '同一 eventId 的作答内容不一致，已拒绝覆盖',
+          draft: draftSnapshot,
+        );
+      }
+      if (e.reason == 'duplicate_without_record') {
+        return SubmitOutcome(
+          status: 'rejected',
+          allowFeedback: false,
+          eventId: eid,
+          message: 'Core 判定重复但本地无该事件记录，状态不一致，已拒绝提交',
+          draft: draftSnapshot,
+        );
+      }
       return SubmitOutcome(
-        status: e.reason,
+        status: 'rejected',
         allowFeedback: false,
         eventId: eid,
-        message: e.reason == 'conflict'
-            ? '同一 eventId 的作答内容不一致，已拒绝覆盖'
-            : '事务中止：${e.reason}',
+        message: '事务中止：${e.reason}',
         draft: draftSnapshot,
       );
     } catch (e) {
