@@ -171,6 +171,11 @@ class AiModelRegistry {
   static const String _prefsKey = 'ai_custom_models';
   static const String _keyPrefix = 'ai_custom_apikey_';
 
+  /// 损坏配置的原文备份键。
+  /// 解析失败时把原始字符串留在这里，界面按空表启动但**不销毁数据**，
+  /// 用户或后续版本仍有机会恢复。
+  static const String _corruptBackupKey = 'ai_custom_models_corrupt';
+
   final AiKeyStore _keyStore;
 
   Future<List<CustomAiModel>> list() async {
@@ -183,8 +188,24 @@ class AiModelRegistry {
           .map((e) => CustomAiModel.fromJson(Map<String, dynamic>.from(e as Map)))
           .toList();
     } catch (_) {
+      // 保留损坏原文（只备份一次，避免覆盖更早的真实备份）
+      if (prefs.getString(_corruptBackupKey) == null) {
+        await prefs.setString(_corruptBackupKey, raw);
+      }
       return <CustomAiModel>[];
     }
+  }
+
+  /// 读取损坏配置的备份原文；无备份返回 null。
+  Future<String?> corruptBackup() async {
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getString(_corruptBackupKey);
+  }
+
+  /// 清除损坏备份（用户确认丢弃后调用）。
+  Future<void> clearCorruptBackup() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove(_corruptBackupKey);
   }
 
   Future<void> _saveAll(List<CustomAiModel> models) async {

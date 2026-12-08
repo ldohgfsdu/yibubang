@@ -116,11 +116,20 @@ void main() {
     expect(await reg.probeSecureStorage(), isNotNull);
   });
 
-  test('R10 损坏的 JSON 不导致崩溃，按空表处理', () async {
+  test('R10 损坏的 JSON 按空表启动，但保留原文不静默覆盖', () async {
     SharedPreferences.setMockInitialValues({'ai_custom_models': 'not-json'});
     final r2 = AiModelRegistry.withKeyStore(FakeKeyStore());
-    expect(await r2.list(), isEmpty);
+
+    expect(await r2.list(), isEmpty, reason: '界面需能正常启动');
+    expect(await r2.corruptBackup(), 'not-json', reason: '必须保留损坏原文供恢复');
+
+    // 覆盖后备份仍在
     await r2.upsert(model('custom-1'));
     expect((await r2.list()).length, 1);
+    expect(await r2.corruptBackup(), 'not-json', reason: '新数据不得冲掉备份');
+
+    // 用户确认丢弃后才清除
+    await r2.clearCorruptBackup();
+    expect(await r2.corruptBackup(), isNull);
   });
 }

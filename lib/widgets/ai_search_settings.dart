@@ -6,6 +6,7 @@ import '../common/platform_adaptive.dart';
 import '../models/ai_search.dart';
 import '../models/ai_search_options.dart';
 import '../services/ai_search_client.dart';
+import '../services/openai_compatible_client.dart';
 import '../widgets/ai_custom_model_dialog.dart';
 import 'common/info_card.dart';
 import 'common/styled_tile.dart';
@@ -22,7 +23,9 @@ class AiSearchSettingsGroup extends StatefulWidget {
 
 class _AiSearchSettingsGroupState extends State<AiSearchSettingsGroup>
     with SingleTickerProviderStateMixin {
-  late final AiModelGateway gateway = widget.gateway ?? AiSearchClient();
+  // 必须与 AI 页面用同一个路由网关，否则自定义模型不会出现在列表里，
+  // 选中后也不会被真正路由到第三方。
+  late final AiModelGateway gateway = widget.gateway ?? AiRouterGateway();
   SharedPreferences? prefs;
   AiSearchOptions options = const AiSearchOptions();
   AiModelCatalog? catalog;
@@ -859,7 +862,15 @@ class _AiSearchSettingsGroupState extends State<AiSearchSettingsGroup>
 
   @override
   void dispose() {
-    if (widget.gateway == null) (gateway as AiSearchClient).dispose();
+    // 只释放自己创建的网关
+    if (widget.gateway == null) {
+      final g = gateway;
+      if (g is AiRouterGateway) {
+        g.dispose();
+      } else if (g is AiSearchClient) {
+        g.dispose();
+      }
+    }
     changes.dispose();
     super.dispose();
   }
