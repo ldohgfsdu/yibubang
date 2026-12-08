@@ -52,6 +52,30 @@ class _QixueAnswerPanelState extends State<QixueAnswerPanel> {
   String? _errorText;
   QixueDraft? _frozen; // 提交中/失败重试时复用
 
+  /// Core 初始化失败时置位：明确阻断作答，不回退普通判分。
+  bool _coreBlocked = false;
+  String? _coreBlockReason;
+
+  @override
+  void initState() {
+    super.initState();
+    _probeCore();
+  }
+
+  /// 进面板先探一次 Core。失败就整块禁用，不静默降级为上游判分。
+  Future<void> _probeCore() async {
+    final session = QixueSession.instance;
+    if (session.isAvailable) return;
+    final flow = await session.ensureReady();
+    if (!mounted) return;
+    if (flow == null) {
+      setState(() {
+        _coreBlocked = true;
+        _coreBlockReason = session.coreError ?? '奇学 Core 初始化失败';
+      });
+    }
+  }
+
   bool get _isMulti => widget.question.type == '2';
   bool get _committed => _last?.allowFeedback == true;
 
@@ -179,6 +203,49 @@ class _QixueAnswerPanelState extends State<QixueAnswerPanel> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
+        // ---- Core 不可用：明确阻断，不给作答入口 ----
+        if (_coreBlocked)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+            child: Container(
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: scheme.errorContainer,
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Icon(Icons.block, color: scheme.onErrorContainer),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          '奇学引擎不可用，本题已停止作答',
+                          style: TextStyle(
+                            color: scheme.onErrorContainer,
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                        const SizedBox(height: 4),
+                        Text(
+                          '${_coreBlockReason ?? '未知原因'}\n'
+                          '不会回退到普通判分；修复后重进本题即可继续。',
+                          style: TextStyle(
+                            color: scheme.onErrorContainer,
+                            fontSize: 12,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+
         // ---- 选项：单选 Radio / 多选 Checkbox ----
         for (final o in opts)
           Builder(builder: (ctx) {
@@ -187,7 +254,9 @@ class _QixueAnswerPanelState extends State<QixueAnswerPanel> {
             if (_isMulti) {
               return CheckboxListTile(
                 value: _selected.contains(key),
-                onChanged: _committed ? null : (_) => _toggle(key),
+                onChanged: (_committed || _coreBlocked)
+                    ? null
+                    : (_) => _toggle(key),
                 title: title,
                 controlAffinity: ListTileControlAffinity.leading,
               );
@@ -197,7 +266,8 @@ class _QixueAnswerPanelState extends State<QixueAnswerPanel> {
               // ignore: deprecated_member_use
               groupValue: _selected.isEmpty ? null : _selected.first,
               // ignore: deprecated_member_use
-              onChanged: _committed ? null : (v) => _toggle(v ?? ''),
+              onChanged:
+                  (_committed || _coreBlocked) ? null : (v) => _toggle(v ?? ''),
               title: title,
             );
           }),
@@ -213,19 +283,27 @@ class _QixueAnswerPanelState extends State<QixueAnswerPanel> {
               runSpacing: 8,
               children: [
                 FilledButton(
-                  onPressed: _busy ? null : () => _submit(Confidence.certain),
+                  onPressed: (_busy || _coreBlocked)
+                      ? null
+                      : () => _submit(Confidence.certain),
                   child: const Text('确定'),
                 ),
                 OutlinedButton(
-                  onPressed: _busy ? null : () => _submit(Confidence.uncertain),
+                  onPressed: (_busy || _coreBlocked)
+                      ? null
+                      : () => _submit(Confidence.uncertain),
                   child: const Text('模糊'),
                 ),
                 OutlinedButton(
-                  onPressed: _busy ? null : () => _submit(Confidence.guess),
+                  onPressed: (_busy || _coreBlocked)
+                      ? null
+                      : () => _submit(Confidence.guess),
                   child: const Text('蒙的'),
                 ),
                 TextButton(
-                  onPressed: _busy ? null : () => _submit(Confidence.unknown),
+                  onPressed: (_busy || _coreBlocked)
+                      ? null
+                      : () => _submit(Confidence.unknown),
                   child: const Text('直接提交'),
                 ),
                 if (_busy)

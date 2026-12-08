@@ -273,6 +273,27 @@ if (widget.controller.shouldHideAnswerInQixue(q)) {
 | 修复 | `initState` 只读 `QixueSession.instance.selectedSync` 到本地字段，不同步通知 controller；controller 的同步交给 `_loadQixueMode()`（异步、post-frame 安全） |
 | 判据 | CI 8 项恢复绿；奇学模式下 controller 的门禁状态在首帧后即可用 |
 
+### F-06 · 复测页单选无选中态反馈，导致「漏选」误判观感（已修，非纯文案）
+
+| 项 | 内容 |
+|---|---|
+| 原记录 | 复测结果页对正确答案标「漏选」 |
+| 复查结论 | 「漏选」标注**本身正确**（用户提交的选择集合确实缺该项）。真正缺陷在**作答时**：复测页单选选项没有任何选中态反馈，用户以为已选中 |
+| 实测 | 点 B 前后两次 `screencap` 对比，B 的字母圆圈仍为灰色底、无边框、无勾选标记 |
+| 根因 | `_buildOptionList` 的高亮分支只有 `isMulti && isSelected`；上游非奇学单选在选中瞬间就揭晓答案（`_isAnswerSubmitted=true`），不需要选中态，奇学要等 Core 裁决才需要 |
+| 修复 | 新增 `!isMulti && isSelected`（primary 容器色 + 1.5px 边框 + `radio_button_checked`）与 `!isMulti && !isSelected`（空心圆）两个分支 |
+| 判据 | 奇学复测页点单选后，该项应立即高亮并出现实心圆标记 |
+
+### F-10 · Core 初始化失败只在提交时才报错，作答入口仍可点（已修）
+
+| 项 | 内容 |
+|---|---|
+| 要求 | 奇学初始化失败必须阻断作答，不得静默切回普通判分 |
+| 原行为 | `QixueAnswerPanel` 只有在点提交后才发现 `flow == null`，选项仍可自由勾选；`QixueSession.ensureReady()` 失败不回退上游判分（这点原本正确） |
+| 修复 | 面板 `initState` 调 `_probeCore()`：Core 不可用则置 `_coreBlocked`，build 顶部渲染红色阻断条（原因 + 「不会回退到普通判分」），全部选项 `onChanged=null`、四个提交按钮 `onPressed=null` |
+| 不开后门 | 阻断只影响奇学作答；非奇学模式仍走上游判分 |
+| 判据 | 人为让 `libstudy_ffi.so` 不可加载 → 进题应见阻断条且无法选择/提交 |
+
 ### 修复涉及文件
 
 | 文件 | 本次 +/− | 性质 |

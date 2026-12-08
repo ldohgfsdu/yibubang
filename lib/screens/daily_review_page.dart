@@ -1351,6 +1351,25 @@ class _DailyReviewPageState extends State<DailyReviewPage> {
                 ],
               );
             }
+          } else if (!isMulti && isSelected) {
+            // 奇学单选：已选未提交。上游非奇学单选在选中瞬间就揭晓答案，
+            // 不需要选中态；奇学要等 Core 裁决，必须有明确反馈，
+            // 否则用户会以为没点上，提交后看到「漏选」。
+            tileColor = scheme.primaryContainer.withValues(alpha: 0.35);
+            borderSide = BorderSide(color: scheme.primary, width: 1.5);
+            badgeColor = scheme.primary;
+            badgeTextColor = scheme.onPrimary;
+            statusTrailing = Icon(
+              Icons.radio_button_checked_rounded,
+              color: scheme.primary,
+              size: 20,
+            );
+          } else if (!isMulti && !isSelected) {
+            statusTrailing = Icon(
+              Icons.radio_button_unchecked_rounded,
+              color: scheme.outlineVariant,
+              size: 20,
+            );
           } else if (isMulti && isSelected) {
             tileColor = scheme.primaryContainer.withValues(alpha: 0.35);
             borderSide = BorderSide(color: scheme.primary, width: 1.5);
