@@ -169,7 +169,11 @@ void main() {
 
     expect(events.any((e) => e.type == 'citations'), isFalse);
     final sent = jsonDecode(srv.captured.first) as Map;
-    expect((sent['messages'] as List).last['content'], 'question');
+    final content = (sent['messages'] as List).last['content'] as String;
+    // 无证据时必须要求模型声明无依据，禁止编造引用与页码
+    expect(content, contains('question'));
+    expect(content, contains('没有可用的检索证据'));
+    expect(content, contains('不要编造'));
   });
 
   test('I3 未授权云端教材时只注入本地题库证据', () async {
@@ -196,7 +200,7 @@ void main() {
     expect(items.length, 1);
   });
 
-  test('I4 无证据时传原问题，统计记录为 0', () async {
+  test('I4 无证据时要求声明无依据，统计记录为 0', () async {
     final srv = await serve([frame('x')]);
     final retriever = QixueEvidenceRetriever(
       textbook: NoTextbook(),
@@ -209,7 +213,11 @@ void main() {
 
     expect(events.any((e) => e.type == 'citations'), isFalse);
     final sent = jsonDecode(srv.captured.first) as Map;
-    expect((sent['messages'] as List).last['content'], 'no evidence');
+    final content = (sent['messages'] as List).last['content'] as String;
+    // 不再把裸问题丢给模型：必须明确要求声明无依据、禁止编造
+    expect(content, contains('no evidence'));
+    expect(content, contains('没有可用的检索证据'));
+    expect(content, contains('不要编造'));
     final st = events.firstWhere((e) => e.type == 'retrieval');
     expect(st.data['after_filter'], 0);
   });

@@ -147,7 +147,29 @@ void main() {
     expect(stats.contextChars, greaterThan(0));
   });
 
-  test('E6 低相关片段被初筛丢弃，不凑满', () async {
+  test('E6 题库低相关候选被初筛丢弃，不凑满', () async {
+    final r = QixueEvidenceRetriever(
+      textbook: FakeTextbook(const {}),
+      questionSearch: (kw) async => [
+        {
+          'id': 'Q1',
+          'title': '张力性气胸',
+          'explain': '张力性气胸的紧急处理要点',
+        },
+        {
+          'id': 'Q2',
+          'title': '哮喘',
+          'explain': '哮喘急性发作的处理',
+        },
+      ],
+      options: const QixueRetrievalOptions(allowCloudTextbook: false),
+    );
+    final (ev, _) = await r.retrieve('张力性气胸');
+    expect(ev.length, 1, reason: '不相关候选必须丢弃');
+    expect(ev.first.questionId, 'Q1');
+  });
+
+  test('E6b 教材片段不做客户端二次初筛，保持服务端排序', () async {
     final tb = FakeTextbook({
       '张力性气胸': [
         hit('b1', 10, snippet: '哮喘急性发作的处理'),
@@ -159,8 +181,10 @@ void main() {
       options: const QixueRetrievalOptions(allowCloudTextbook: true),
     );
     final (ev, _) = await r.retrieve('张力性气胸');
-    expect(ev.length, 1, reason: '不相关片段必须丢弃');
-    expect(ev.first.bookId, 'b2');
+    // 云端引擎已按相关性排序返回；客户端再用 2 字滑窗覆盖率过滤会误杀
+    // （长问句覆盖率被稀释），因此教材不做二次初筛，只按预算限流。
+    expect(ev.length, 2);
+    expect(ev.map((e) => e.bookId), ['b1', 'b2'], reason: '保持服务端返回顺序');
   });
 
   test('E7 补充检索不超过上限 2 次', () async {

@@ -32,6 +32,8 @@ class QixueEvidence {
     this.edition = '',
     this.printedPage = '',
     this.pdfPage = 0,
+    this.imageKey = '',
+    this.pageCount = 0,
     this.sourceIds = const [],
     this.questionId = '',
     this.needsReview = false,
@@ -48,6 +50,13 @@ class QixueEvidence {
   final String edition;
   final String printedPage;
   final int pdfPage;
+
+  /// 教材原文页图 key 与总页数。
+  /// 必须透传：`TextbookGateway._validatePage` 要求 `1 ≤ pdfPage ≤ pageCount`，
+  /// 缺任一项都会让「点击教材引用打开原文」直接抛「教材页码无效」。
+  final String imageKey;
+  final int pageCount;
+
   final List<String> sourceIds;
   final String questionId;
   final bool needsReview;
@@ -81,7 +90,9 @@ class QixueEvidence {
         sourceVersion: sourceVersion,
         edition: edition,
         printedPage: printedPage,
+        imageKey: imageKey,
         pdfPage: pdfPage,
+        pageCount: pageCount,
         needsReview: needsReview,
       );
 }
@@ -125,26 +136,38 @@ class QixueRetrievalStats {
 class QixueRetrievalOptions {
   const QixueRetrievalOptions({
     this.maxSupplements = 2,
-    this.maxEvidence = 5,
+    this.maxEvidence = 12,
+    this.maxTextbookEvidence = 8,
+    this.maxQuestionEvidence = 4,
     this.minRelevance = 0.12,
     this.snippetChars = 900,
-    this.allowCloudTextbook = false,
+    this.allowCloudTextbook = true,
     this.syntheticOnly = false,
   });
 
   /// 最多补充检索次数（不含初次）
   final int maxSupplements;
 
-  /// 送入 prompt 的证据条数上限。**按需选取，不强行凑满**
+  /// 送入 prompt 的证据总条数上限，对齐内置 `ai_search_result_count` 默认 12。
+  /// **按需选取，不强行凑满**：只取通过初筛的证据，不为填满上限而放宽阈值。
   final int maxEvidence;
+
+  /// 教材证据条数上限，对齐内置 `ai_search_textbook_count` 默认 8。
+  final int maxTextbookEvidence;
+
+  /// 题库证据条数上限，对齐内置 `result_count - textbook_count` 默认 4。
+  final int maxQuestionEvidence;
 
   /// 初筛阈值，低于此值丢弃
   final double minRelevance;
 
   final int snippetChars;
 
-  /// 云端教材是否允许外发给第三方模型。
-  /// 服务方授权未确认前必须为 false，此时云端片段只做本地展示、不进 prompt。
+  /// 云端教材是否允许检索并外发给第三方模型。
+  ///
+  /// 默认开启：教材检索与引用是内置 AI 的既有能力，第三方替换必须对齐。
+  /// 外发范围限定为**清洗后的文本片段**（900 字/条），不含 PDF、页图与坐标明细；
+  /// 用户可在设置页关闭，关闭后只走本地题库证据。
   final bool allowCloudTextbook;
 
   /// 为 true 时只使用合成片段（外发链路验证用）
@@ -156,7 +179,22 @@ class QixueEvidenceRetriever {
     required this.textbook,
     this.questionSearch,
     this.options = const QixueRetrievalOptions(),
+    this.settingsManaged = false,
   });
+
+  /// 为 true 时，检索配置由客户端每轮按用户设置刷新（生产装配）。
+  /// 为 false 时保留调用方显式给定的配置（测试注入 / 自定义装配）。
+  final bool settingsManaged;
+
+  /// 按新配置重建检索器（复用同一教材网关与题库回调，不新建任何资源）。
+  /// 用于每轮提问前按当前设置（外发授权、证据预算）刷新配置。
+  QixueEvidenceRetriever withOptions(QixueRetrievalOptions newOptions) =>
+      QixueEvidenceRetriever(
+        textbook: textbook,
+        questionSearch: questionSearch,
+        options: newOptions,
+        settingsManaged: settingsManaged,
+      );
 
   /// 本地题库检索：直接复用 QuestionSearchRepository.loadPage，
   /// 不自行实现 SQL，避免与上游检索行为产生差异。
@@ -203,8 +241,10 @@ class QixueEvidenceRetriever {
     }
   }
 
-  /// 单次题库检索返回的证据条数上限（与既有行为一致）。
-  static const int maxQuestionEvidence = 5;
+  /// 单次题库检索的候选条数安全上限。
+  /// 真正的按来源限流在 [QixueEvidenceRetriever.retrieve] 里按
+  /// [QixueRetrievalOptions.maxQuestionEvidence] 执行，这里只防内存膨胀。
+  static const int maxQuestionEvidence = 12;
 
   /// 滑窗候选词上限：控制单次检索的 SQL 次数硬上限。
   /// 3 字 + 2 字滑窗对长问句会超过 40 个，这里给足覆盖；
@@ -407,18 +447,42 @@ class QixueEvidenceRetriever {
       stats.afterDedup = deduped.length;
 
       // ---- 初筛 + 授权过滤 + 排序 ----
+      //
+      // 教材与题库的相关性判据不同：
+      //   教材：云端检索引擎已按相关性排序返回，客户端不再做二次初筛。
+      //         长问句的 2 字滑窗覆盖率会被稀释（如「内源性与外源性凝血途径」
+      //         对「第三章 血液（二）凝血过程」只命中 1/10），会误杀服务端
+      //         已判相关的片段，浪费已消耗的检索配额。
+      //   题库：本地 LIKE 检索噪声大，保留关键词覆盖率初筛。
       final scored = <QixueEvidence>[];
       for (final e in deduped) {
+        if (e.kind == 'textbook') {
+          if (!options.allowCloudTextbook) continue;
+          scored.add(_withRelevance(e, 1));
+          continue;
+        }
         final rel = keywordCoverage(query, '${e.title} ${e.snippet}');
         if (rel < options.minRelevance) continue;
-        // 云端教材授权未确认：不进 prompt
-        if (e.kind == 'textbook' && !options.allowCloudTextbook) continue;
         scored.add(_withRelevance(e, rel));
       }
       scored.sort((a, b) => b.relevance.compareTo(a.relevance));
 
-      // 按需选取，不凑满
-      final picked = scored.take(options.maxEvidence).toList();
+      // 按需选取，不凑满：只取通过初筛的证据，并按来源分别限流，
+      // 对齐内置 textbook_count / result_count 的预算口径。
+      final picked = <QixueEvidence>[];
+      var textbookPicked = 0;
+      var questionPicked = 0;
+      for (final e in scored) {
+        if (picked.length >= options.maxEvidence) break;
+        if (e.kind == 'textbook') {
+          if (textbookPicked >= options.maxTextbookEvidence) continue;
+          textbookPicked++;
+        } else {
+          if (questionPicked >= options.maxQuestionEvidence) continue;
+          questionPicked++;
+        }
+        picked.add(e);
+      }
       stats.afterFilter = picked.length;
       // 脱敏调试日志：只记数量与 ID，不记证据正文
       QixueRetrievalDebug.log(
@@ -451,6 +515,8 @@ class QixueEvidenceRetriever {
         edition: e.edition,
         printedPage: e.printedPage,
         pdfPage: e.pdfPage,
+        imageKey: e.imageKey,
+        pageCount: e.pageCount,
         sourceIds: e.sourceIds,
         questionId: e.questionId,
         needsReview: e.needsReview,
@@ -485,6 +551,8 @@ class QixueEvidenceRetriever {
           edition: c.edition,
           printedPage: c.printedPage,
           pdfPage: c.pdfPage,
+          imageKey: c.imageKey,
+          pageCount: c.pageCount,
           sourceIds: c.sourceIds,
           needsReview: c.needsReview,
         ));

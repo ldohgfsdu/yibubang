@@ -17,6 +17,7 @@ import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/ai_search.dart';
+import '../models/ai_search_options.dart';
 import 'ai_search_client.dart';
 import 'qixue_evidence_retriever.dart';
 import '../repositories/question_search_repository.dart';
@@ -360,6 +361,13 @@ class AiModelRegistry {
   }
 }
 
+/// 第三方路径是否允许检索云端教材并把文本片段外发给服务商。
+///
+/// 默认开启：教材检索与引用是内置 AI 的既有能力，第三方替换必须对齐。
+/// 外发范围限定为清洗后的**文本片段**（不含 PDF、页图、坐标明细）。
+/// 用户可在设置页关闭，关闭后第三方回答只使用本地题库证据。
+const String aiThirdPartyTextbookShareKey = 'ai_third_party_textbook_share';
+
 /// OpenAI-compatible 客户端。
 ///
 /// 只做协议转换 + 错误映射，不承担任何业务规则。
@@ -383,6 +391,37 @@ class OpenAiCompatibleClient implements AiSearchGateway {
 
   /// 当前选中的自定义模型 id（由 AiRouterGateway 维护）
   String? selectedCustomId;
+
+  /// 每轮提问前按当前设置刷新检索配置：
+  /// 教材外发授权开关 + 内置证据预算（教材条目数 / 总条目数）。
+  ///
+  /// 复用同一个教材网关与题库回调，只换配置，不新建任何资源，
+  /// 也不引入全局单例；设置一改，下一轮提问立即生效。
+  Future<QixueEvidenceRetriever?> _turnRetriever() async {
+    final base = retriever;
+    if (base == null) return null;
+    // 外部注入的检索器（测试 / 自定义装配）保留调用方显式给定的配置；
+    // 只有生产装配的检索器才按用户设置刷新。
+    if (!base.settingsManaged || base.options.syntheticOnly) return base;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final builtin = AiSearchOptions.fromPreferences(prefs);
+      final share = prefs.getBool(aiThirdPartyTextbookShareKey) ?? true;
+      return base.withOptions(QixueRetrievalOptions(
+        maxSupplements: base.options.maxSupplements,
+        maxEvidence: builtin.resultCount,
+        maxTextbookEvidence: builtin.textbookCount,
+        maxQuestionEvidence: builtin.questionCount,
+        minRelevance: base.options.minRelevance,
+        snippetChars: base.options.snippetChars,
+        allowCloudTextbook: share,
+        syntheticOnly: false,
+      ));
+    } catch (_) {
+      // 读设置失败不影响本轮：退回检索器自身配置
+      return base;
+    }
+  }
 
   @override
   Future<AiQuota> quota() async {
@@ -480,7 +519,7 @@ class OpenAiCompatibleClient implements AiSearchGateway {
     // 检索与生成彻底分离：这里只做检索和组装，不调用任何生成模型。
     List<QixueEvidence> evidence = const [];
     QixueRetrievalStats? retrievalStats;
-    final r = retriever;
+    final r = await _turnRetriever();
     if (r != null) {
       try {
         final (ev, st) = await r.retrieve(question);
@@ -492,9 +531,11 @@ class OpenAiCompatibleClient implements AiSearchGateway {
       }
     }
 
-    final userContent = evidence.isEmpty
-        ? question
-        : QixueEvidenceRetriever.buildEvidencePrompt(question, evidence);
+    // 无证据（含检索异常）时也走 buildEvidencePrompt 的空证据分支：
+    // 明确要求模型声明没有教材/题库依据、禁止编造引用与页码，
+    // 不再把裸问题直接丢给模型（旧行为会让模型裸答且 UI 无任何无依据标记）。
+    final userContent =
+        QixueEvidenceRetriever.buildEvidencePrompt(question, evidence);
     messages.add({'role': 'user', 'content': userContent});
 
     final body = <String, dynamic>{
@@ -690,13 +731,17 @@ class AiRouterGateway implements AiSearchGateway, AiModelGateway {
         tp.retriever = QixueEvidenceRetriever(
           textbook: TextbookClient(),
           questionSearch: searchQuestions,
-          options: const QixueRetrievalOptions(allowCloudTextbook: false),
+          // 教材外发授权与证据预算在每轮 search 时按设置刷新，
+          // 这里只给安全默认，不硬编码关闭教材。
+          options: const QixueRetrievalOptions(),
+          settingsManaged: true,
         );
       } else if (incoming.questionSearch == null) {
         tp.retriever = QixueEvidenceRetriever(
           textbook: incoming.textbook,
           questionSearch: searchQuestions,
           options: incoming.options,
+          settingsManaged: incoming.settingsManaged,
         );
       } else {
         tp.retriever = incoming;

@@ -32,6 +32,10 @@ class _AiSearchSettingsGroupState extends State<AiSearchSettingsGroup>
   String selectedModel = 'stable';
   bool saving = false;
   bool refreshing = false;
+
+  /// 第三方模型是否允许检索云端教材并外发文本片段（默认开启）。
+  /// 只影响第三方路径；内置路径不受此开关约束。
+  bool textbookShare = true;
   final changes = ValueNotifier<int>(0);
 
   @override
@@ -48,8 +52,28 @@ class _AiSearchSettingsGroupState extends State<AiSearchSettingsGroup>
       prefs = localPrefs;
       options = AiSearchOptions.fromPreferences(localPrefs);
       selectedModel = localPrefs.getString('ai_answer_model') ?? 'stable';
+      textbookShare =
+          localPrefs.getBool(aiThirdPartyTextbookShareKey) ?? true;
       catalog = localModels;
     });
+  }
+
+  Future<void> _setTextbookShare(bool value) async {
+    final p = prefs;
+    if (p == null || saving) return;
+    setState(() => saving = true);
+    try {
+      await p.setBool(aiThirdPartyTextbookShareKey, value);
+      if (mounted) setState(() => textbookShare = value);
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('设置保存失败，请重试')));
+      }
+    } finally {
+      if (mounted) setState(() => saving = false);
+    }
   }
 
   Future<void> _saveOptions(AiSearchOptions value) async {
@@ -849,6 +873,15 @@ class _AiSearchSettingsGroupState extends State<AiSearchSettingsGroup>
           label: '上下文轮数',
           trailing: _value('${options.contextWindowTurns} 轮'),
           onTap: canSave ? _contextWindowTurns : null,
+        ),
+        IconTile(
+          icon: Icons.menu_book_rounded,
+          label: '第三方模型使用云端教材',
+          onTap: canSave ? () => _setTextbookShare(!textbookShare) : null,
+          trailing: Switch(
+            value: textbookShare,
+            onChanged: canSave ? _setTextbookShare : null,
+          ),
         ),
         IconTile(
           icon: Icons.info_outline_rounded,

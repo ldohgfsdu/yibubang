@@ -93,12 +93,14 @@ void main() {
     expect(spy.queries.length, 1);
   });
 
-  test('W4 生产检索器保持禁止云端教材外发', () {
+  test('W4 生产检索器由设置托管：默认允许教材外发', () {
     final c = AiSearchController();
     final r = ((c.gateway as AiRouterGateway).thirdParty
             as OpenAiCompatibleClient)
         .retriever!;
-    expect(r.options.allowCloudTextbook, isFalse);
+    expect(r.settingsManaged, isTrue, reason: '生产装配必须由用户设置驱动');
+    expect(r.options.allowCloudTextbook, isTrue,
+        reason: '教材检索与引用默认开启');
   });
 }
 

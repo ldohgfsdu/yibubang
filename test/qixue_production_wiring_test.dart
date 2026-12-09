@@ -35,14 +35,19 @@ void main() {
     );
   });
 
-  test('P2 默认构造的检索器禁止云端教材外发', () async {
+  test('P2 默认构造的检索器由设置托管，默认允许教材外发', () async {
     SharedPreferences.setMockInitialValues({});
     final router = AiRouterGateway();
     final r = (router.thirdParty as OpenAiCompatibleClient).retriever!;
     expect(
+      r.settingsManaged,
+      isTrue,
+      reason: '生产装配必须由用户设置驱动，不能硬编码',
+    );
+    expect(
       r.options.allowCloudTextbook,
-      isFalse,
-      reason: '云端教材授权未确认前必须禁止外发',
+      isTrue,
+      reason: '教材检索与引用默认开启，对齐内置 AI 能力',
     );
   });
 
@@ -85,6 +90,7 @@ void main() {
     addTearDown(() => server.close(force: true));
 
     // 重新写入指向真实端口的模型，模拟用户配置完成
+    // 教材外发显式关闭：本用例只验证题库侧链路，不发起真实云端教材请求
     SharedPreferences.setMockInitialValues({
       'ai_custom_models': jsonEncode([
         {
@@ -96,6 +102,7 @@ void main() {
         }
       ]),
       'ai_answer_model': 'custom-1',
+      'ai_third_party_textbook_share': false,
     });
 
     // KeyStore 用内存替身（真实安全存储需要平台绑定，单测环境不可用）。
@@ -125,10 +132,10 @@ void main() {
     expect(st.containsKey('context_chars'), isTrue);
     expect(st.containsKey('elapsed_ms'), isTrue);
 
-    // 授权隔离：未授权的云端教材不得进入请求
+    // 授权隔离：关闭教材外发时，云端教材不得进入请求
     expect(content, isNot(contains('PDF第')),
-        reason: '未授权教材片段不得外发');
-    // 无证据时 prompt 为原问题（不得凭空注入）
+        reason: '关闭教材外发后教材片段不得外发');
+    // 无证据时 prompt 仍带原问题
     expect(content, contains('磷脂双分子层'));
   });
 }

@@ -159,10 +159,12 @@ void main() {
     expect(st['raw_hits'], 0);
     expect(st['after_filter'], 0, reason: '无证据可作依据');
 
-    // 不注入
+    // 不注入证据：无证据时要求模型声明无依据、禁止编造引用
     final body = jsonDecode(captured.first) as Map;
     final prompt = (body['messages'] as List).last['content'] as String;
-    expect(prompt, '磷脂双分子层', reason: '无证据时传原问题');
+    expect(prompt, contains('磷脂双分子层'));
+    expect(prompt, contains('没有可用的检索证据'),
+        reason: '无证据时必须声明无依据');
     expect(prompt, isNot(contains('[1]')));
 
     // 不引用
