@@ -34,6 +34,7 @@ class QixueTeachingSheet extends StatefulWidget {
     required this.itemVersion,
     required this.eventId,
     required this.rawResponse,
+    this.subjectHints = const [],
   });
 
   final Question question;
@@ -46,6 +47,9 @@ class QixueTeachingSheet extends StatefulWidget {
   /// 本次提交的原始选择（索引串）
   final String rawResponse;
 
+  /// 题目所属学科（用于核心教材优先，跨学科按需补充）
+  final List<String> subjectHints;
+
   static Future<void> show(
     BuildContext context, {
     required Question question,
@@ -53,6 +57,7 @@ class QixueTeachingSheet extends StatefulWidget {
     required String itemVersion,
     required String eventId,
     required String rawResponse,
+    List<String> subjectHints = const [],
   }) {
     return showModalBottomSheet<void>(
       context: context,
@@ -69,6 +74,7 @@ class QixueTeachingSheet extends StatefulWidget {
           itemVersion: itemVersion,
           eventId: eventId,
           rawResponse: rawResponse,
+          subjectHints: subjectHints,
         ),
       ),
     );
@@ -155,6 +161,7 @@ class _QixueTeachingSheetState extends State<QixueTeachingSheet> {
         currentEventId: widget.eventId,
         question: widget.question,
         pickedResponse: widget.rawResponse,
+        subjectHints: widget.subjectHints,
       );
       if (!mounted) return;
       setState(() {

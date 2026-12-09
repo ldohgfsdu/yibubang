@@ -23,6 +23,7 @@ import '../db/qixue_teaching_store.dart';
 import '../models/question.dart';
 import '../repositories/question_search_repository.dart';
 import 'openai_compatible_client.dart' show aiThirdPartyTextbookShareKey;
+import 'qixue_evidence_reranker.dart';
 import 'qixue_evidence_retriever.dart';
 import 'qixue_teaching_client.dart';
 import 'qixue_teaching_context.dart';
@@ -212,6 +213,7 @@ class QixueTeachingService {
     required String currentEventId,
     required Question question,
     required String pickedResponse,
+    List<String> subjectHints = const [],
     bool plainExplainRequested = false,
     int? nowMs,
   }) async {
@@ -328,6 +330,13 @@ class QixueTeachingService {
       plan: effectivePlan,
       query: _evidenceQuery(question),
       allowCloudTextbook: allowTextbook,
+      // 复用已有重排序能力：题目学科提示进入 RerankContext.subjectHints，
+      // 使核心教材优先、跨学科按需补充；不新增检索算法
+      rerankContext: RerankContext(
+        query: _evidenceQuery(question),
+        intent: QixueEvidenceReranker.inferIntent(_evidenceQuery(question)),
+        subjectHints: subjectHints,
+      ),
     );
 
     // 提示词（最小必要上下文）

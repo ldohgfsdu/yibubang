@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../../db/question_bank_manager.dart';
 import '../../models/question.dart';
 import '../../widgets/qixue_answer_footer.dart';
 import '../../widgets/qixue_teaching_sheet.dart';
@@ -73,6 +74,31 @@ class _QuestionPageItemState extends State<QuestionPageItem> {
   Future<void> _openTeaching() async {
     final eventId = widget.controller.qixueEventIdFor(widget.question.id);
     if (eventId.isEmpty) return;
+
+    // 从题库只读解析学科名：复用已有重排序的学科相关性，不新增算法
+    final hints = <String>[];
+    final bankId = widget.controller.bankId;
+    final subjectId = widget.controller.chapter.subjectId;
+    if (bankId != null && bankId.isNotEmpty && subjectId.isNotEmpty) {
+      try {
+        final db = await QuestionBankDatabaseManager().openBank(bankId);
+        final rows = await db.query(
+          'Subject',
+          columns: ['name'],
+          where: 'id = ?',
+          whereArgs: [subjectId],
+          limit: 1,
+        );
+        if (rows.isNotEmpty) {
+          final name = rows.first['name'] as String?;
+          if (name != null && name.isNotEmpty) hints.add(name);
+        }
+      } catch (_) {
+        // 学科名取不到时退化为无提示，不影响教学链路
+      }
+    }
+    if (!mounted) return;
+
     await QixueTeachingSheet.show(
       context,
       question: widget.question,
@@ -80,6 +106,7 @@ class _QuestionPageItemState extends State<QuestionPageItem> {
       itemVersion: widget.controller.qixueItemVersion,
       eventId: eventId,
       rawResponse: widget.controller.qixueRawResponseFor(widget.question.id),
+      subjectHints: hints,
     );
   }
 
