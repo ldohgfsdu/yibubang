@@ -11,6 +11,8 @@
 //   5 引用元数据原样保留，edition 缺失就不显示，不编造
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart';
+
 
 import '../models/ai_search.dart';
 import '../repositories/question_search_repository.dart';
@@ -308,6 +310,12 @@ class QixueEvidenceRetriever {
       // 按需选取，不凑满
       final picked = scored.take(options.maxEvidence).toList();
       stats.afterFilter = picked.length;
+      // 脱敏调试日志：只记数量与 ID，不记证据正文
+      QixueRetrievalDebug.log(
+        query: query,
+        stats: stats,
+        evidenceIds: picked.map((e) => e.dedupKey).toList(),
+      );
       stats.contextChars = picked.fold<int>(
         0,
         (s, e) => s + e.snippet.length + e.citationTag.length,
@@ -317,6 +325,7 @@ class QixueEvidenceRetriever {
     } catch (e) {
       stats.error = e.toString();
       stats.elapsedMs = sw.elapsedMilliseconds;
+      QixueRetrievalDebug.log(query: query, stats: stats, evidenceIds: const []);
       // 检索失败返回空证据，交给上层明确告知模型「无依据」，不静默编造
       return (const <QixueEvidence>[], stats);
     }
@@ -453,4 +462,34 @@ class QixueEvidenceRetriever {
 
   /// 统计 JSON，便于日志与验收
   static String statsJson(QixueRetrievalStats s) => jsonEncode(s.toJson());
+}
+
+
+/// 检索调试日志（脱敏）。
+///
+/// 只输出数量、耗时与证据身份，不输出证据正文、用户问题原文或 API Key。
+/// 走 debugPrint，release 下不展示在 UI，仅用于定位链路断点。
+class QixueRetrievalDebug {
+  static void log({
+    required String query,
+    required QixueRetrievalStats stats,
+    required List<String> evidenceIds,
+  }) {
+    final parts = <String>[
+      'q_len=${query.length}',
+      'tb_req=${stats.textbookRequests}',
+      'q_req=${stats.questionQueries}',
+      'supp=${stats.supplementRounds}',
+      'raw=${stats.rawHits}',
+      'dedup=${stats.afterDedup}',
+      'filter=${stats.afterFilter}',
+      'ctx_chars=${stats.contextChars}',
+      'ms=${stats.elapsedMs}',
+      if (stats.textbookError != null) 'tb_err=yes',
+      if (stats.questionError != null) 'q_err=yes',
+      if (stats.error != null) 'fatal=yes',
+      'ids=${evidenceIds.join(",")}',
+    ];
+    debugPrint('[qixue-retrieval] ${parts.join(" ")}');
+  }
 }
