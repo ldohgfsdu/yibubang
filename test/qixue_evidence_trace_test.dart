@@ -154,8 +154,10 @@ void main() {
     await server.close(force: true);
 
     final st = events.firstWhere((e) => e.type == 'retrieval').data;
-    expect(st['raw_hits'], greaterThan(0), reason: '已检索到候选');
-    expect(st['after_filter'], 0, reason: '但被授权过滤，不算依据');
+    // 未授权时直接不检索（不消耗配额），而非检索后再过滤
+    expect(st['textbook_requests'], 0, reason: '未授权不得发起云端检索');
+    expect(st['raw_hits'], 0);
+    expect(st['after_filter'], 0, reason: '无证据可作依据');
 
     // 不注入
     final body = jsonDecode(captured.first) as Map;

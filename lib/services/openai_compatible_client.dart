@@ -644,25 +644,25 @@ class AiRouterGateway implements AiSearchGateway, AiModelGateway {
     AiSearchGateway? builtin,
     AiSearchGateway? thirdParty,
     AiModelRegistry? registry,
-    QixueEvidenceRetriever? retriever,
+    QixueEvidenceRetriever? evidenceRetriever,
   })  : _registry = registry ?? AiModelRegistry.instance,
         builtin = builtin ?? AiSearchClient(),
         _tp = thirdParty ??
             OpenAiCompatibleClient(
               registry: registry ?? AiModelRegistry.instance,
-              retriever: retriever,
             ) {
     // 题库检索复用 QuestionSearchRepository，不自行实现 SQL。
     // 两条路径都要接上：
     //   a) 未传 retriever → 建默认检索器
     //   b) 传了 retriever 但没带 questionSearch → 补上（r9 真机缺陷）
+    // 装配统一收口在 router：
+    //   - 未传 evidenceRetriever → 建完整默认检索器
+    //   - 传了但缺题库回调 → 保留 textbook/options，补上回调
     final tp = _tpClient;
     if (tp != null) {
-      // 构造期内不能直接引用实例方法（this 尚未就绪），
-      // 用闭包延迟到实际调用时再绑定 repo。
       Future<List<Map<String, String>>> searchQuestions(String kw) =>
           QixueEvidenceRetriever.searchQuestionBank(_questionRepo, kw);
-      final incoming = retriever;
+      final incoming = evidenceRetriever ?? tp.retriever;
       if (incoming == null) {
         tp.retriever = QixueEvidenceRetriever(
           textbook: TextbookClient(),
@@ -670,13 +670,13 @@ class AiRouterGateway implements AiSearchGateway, AiModelGateway {
           options: const QixueRetrievalOptions(allowCloudTextbook: false),
         );
       } else if (incoming.questionSearch == null) {
-        // 传入的检索器缺题库回调：保留 textbook/options，只补检索能力。
-        // r9 真机无题库证据的根因就在这里被漏掉。
         tp.retriever = QixueEvidenceRetriever(
           textbook: incoming.textbook,
           questionSearch: searchQuestions,
           options: incoming.options,
         );
+      } else {
+        tp.retriever = incoming;
       }
     }
   }

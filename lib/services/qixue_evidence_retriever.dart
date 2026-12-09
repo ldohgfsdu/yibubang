@@ -282,7 +282,11 @@ class QixueEvidenceRetriever {
       }
 
       // ---- 初次检索 ----
-      collected.addAll(await _searchTextbook(query, stats));
+      // 云端教材未授权外发时不检索：避免无效网络请求与配额消耗。
+      // 用户主动查看教材走 TextbookSearchPage，不受此影响。
+      if (options.allowCloudTextbook) {
+        collected.addAll(await _searchTextbook(query, stats));
+      }
       collected.addAll(await _searchQuestions(query, stats));
 
       // ---- 补充检索：只在有效证据不足时进行 ----
@@ -292,7 +296,9 @@ class QixueEvidenceRetriever {
         if (_effective(collected, query) >= options.maxEvidence) break;
         round++;
         stats.supplementRounds++;
-        collected.addAll(await _searchTextbook(kw, stats));
+        if (options.allowCloudTextbook) {
+          collected.addAll(await _searchTextbook(kw, stats));
+        }
         collected.addAll(await _searchQuestions(kw, stats));
       }
 

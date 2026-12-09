@@ -5,9 +5,6 @@ import '../db/database_helper.dart';
 import '../models/ai_search.dart';
 import 'ai_search_client.dart';
 import 'openai_compatible_client.dart';
-import 'qixue_evidence_retriever.dart';
-import '../repositories/question_search_repository.dart';
-import 'textbook_client.dart';
 
 class AiSearchController extends ChangeNotifier {
   final AiSearchStore store;
@@ -109,22 +106,8 @@ class AiSearchController extends ChangeNotifier {
       // 默认装配证据检索器。allowCloudTextbook 保持 false：
       // 云端教材外发授权未确认前，真实教材片段不进入第三方 prompt，
       // 只用本地题库证据与合成片段。
-      gateway = gateway ??
-          AiRouterGateway(
-            // 题库回调必须在此显式传入：router 只在 retriever 为 null 时
-            // 才补默认回调，传入非 null 的 retriever 会导致题库检索永远为空。
-            retriever: QixueEvidenceRetriever(
-              textbook: TextbookClient(),
-              questionSearch: (kw) async =>
-                  QixueEvidenceRetriever.searchQuestionBank(
-                QuestionSearchRepository(),
-                kw,
-              ),
-              options: const QixueRetrievalOptions(
-                allowCloudTextbook: false,
-              ),
-            ),
-          );
+      // 检索器装配统一交给 AiRouterGateway，避免两个入口各自维护初始化逻辑。
+      gateway = gateway ?? AiRouterGateway();
   void _notify() {
     if (!_disposed) notifyListeners();
   }

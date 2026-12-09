@@ -128,7 +128,8 @@ void main() {
     );
     final (ev, stats) = await r.retrieve('磷脂双分子层');
     expect(ev, isEmpty, reason: '未授权不得外发');
-    expect(stats.textbookRequests, 1, reason: '检索仍会发生，用于本地展示');
+    // 未授权时不发起云端检索，避免无效网络请求与配额消耗
+    expect(stats.textbookRequests, 0, reason: '未授权不得发起云端检索');
   });
 
   test('E5 授权后云端片段可进入证据', () async {
