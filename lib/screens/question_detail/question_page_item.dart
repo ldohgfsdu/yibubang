@@ -39,6 +39,14 @@ class _QuestionPageItemState extends State<QuestionPageItem> {
   void initState() {
     super.initState();
     widget.controller.addListener(_onControllerChanged);
+    // 奇学模式：从 Core 只读恢复本题提交状态（会话态在离开页面后会丢）
+    if (widget.controller.qixueModeActive) {
+      // 版本口径必须与 QixueAnswerPanel 提交时一致（controller.qixueItemVersion）
+      widget.controller.restoreQixueState(
+        widget.question.id,
+        itemVersion: widget.controller.qixueItemVersion,
+      );
+    }
   }
 
   @override

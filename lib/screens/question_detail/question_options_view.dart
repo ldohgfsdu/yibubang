@@ -63,6 +63,13 @@ class _QuestionOptionsViewState extends State<QuestionOptionsView> {
     setState(() {
       _qixueMode = on;
     });
+    // 奇学模式：从 Core 只读恢复本题提交状态（会话态在离开页面后会丢）
+    if (on) {
+      await widget.controller.restoreQixueState(
+        widget.question.id,
+        itemVersion: widget.controller.qixueItemVersion,
+      );
+    }
   }
 
   @override

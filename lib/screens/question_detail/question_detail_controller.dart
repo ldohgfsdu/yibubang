@@ -13,6 +13,7 @@ import '../../models/question.dart';
 import '../../core/qixue/qixue_answer_codec.dart';
 import '../../core/qixue/qixue_answer_flow.dart';
 import '../../core/qixue/qixue_session.dart';
+import '../../core/qixue/qixue_store.dart';
 import '../../services/ykb_sync_service.dart';
 
 /// 题目详情页状态管理控制器
@@ -604,6 +605,34 @@ class QuestionDetailController extends ChangeNotifier
 
   /// 该题最近一次提交的原始选择（索引串）
   String qixueRawResponseFor(String itemId) => _qixueRawResponses[itemId] ?? '';
+
+  /// 从 Core **只读**恢复该题的提交状态。
+  ///
+  /// 会话内存态在离开页面后丢失；重新进入时按权威事件流恢复，
+  /// 避免已提交题目回到「未作答」视图（会导致重复作答与讲解入口缺失）。
+  /// 不写任何权威数据，不改判分与调度。
+  Future<void> restoreQixueState(String itemId, {String? itemVersion}) async {
+    if (_qixueCommitted.contains(itemId)) return;
+    final flow = await QixueSession.instance.ensureReady();
+    if (flow == null) return;
+    try {
+      final scope = QixueScope(
+        learnerId: qixueLearnerId,
+        itemId: itemId,
+        itemVersion: itemVersion ?? qixueItemVersion,
+        sandbox: true,
+      );
+      final rows = await flow.store.attemptsInScope(scope);
+      if (rows.isEmpty) return;
+      final last = rows.last;
+      _qixueCommitted.add(itemId);
+      _qixueEventIds[itemId] = (last['event_id'] as String?) ?? '';
+      _qixueRawResponses[itemId] = (last['response'] as String?) ?? '';
+      notifyListeners();
+    } catch (_) {
+      // 恢复失败不阻断作答：按未提交处理，由用户重新作答
+    }
+  }
 
   /// 奇学模式下是否应隐藏答案与解析
   /// - 非奇学模式：始终 false（保持原行为）

@@ -251,6 +251,33 @@ class QixueTeachingService {
       }
     }
 
+    // 确定且答对 / 自信度未知：不调用模型（省预算，也避免空证据下的自相矛盾讲解）
+    if (plan.personalized &&
+        (plan.band == TeachingBand.none ||
+            plan.band == TeachingBand.keepUnknown)) {
+      final msg = plan.band == TeachingBand.none
+          ? '确定且答对，无需额外讲解'
+          : '自信度未知，保持未知，不提供额外讲解';
+      await _record(
+        id: teachingId,
+        scope: scope,
+        triggerEventId: currentEventId,
+        plan: plan,
+        signal: suggestion.signal,
+        question: question,
+        status: 'blocked',
+        error: msg,
+        nowMs: now,
+      );
+      return TeachingResult(
+        teachingId: teachingId,
+        plan: plan,
+        status: 'blocked',
+        evidenceCount: 0,
+        error: msg,
+      );
+    }
+
     // 预算（首期由用户主动触发，仍受日预算约束）
     final budget = await remainingBudget(nowMs: now);
     if (budget <= 0) {

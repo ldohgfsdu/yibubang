@@ -243,7 +243,13 @@ class _QixueTeachingSheetState extends State<QixueTeachingSheet> {
     final scheme = theme.colorScheme;
 
     return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
+      // 软键盘弹出时整体上移，保证底部「保存回忆」始终可见可点
+      padding: EdgeInsets.fromLTRB(
+        16,
+        12,
+        16,
+        16 + MediaQuery.viewInsetsOf(context).bottom,
+      ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -269,6 +275,8 @@ class _QixueTeachingSheetState extends State<QixueTeachingSheet> {
                     ? _buildMessage(context, _error!, scheme.error)
                     : _buildContent(context, scheme),
           ),
+          if (_result != null && _result!.status != 'blocked')
+            _buildRecallBar(context),
         ],
       ),
     );
@@ -294,6 +302,7 @@ class _QixueTeachingSheetState extends State<QixueTeachingSheet> {
     }
 
     return ListView(
+      padding: const EdgeInsets.only(bottom: 12),
       children: [
         // 可追溯理由（RC1.1 §8.3）
         Text(
@@ -353,22 +362,29 @@ class _QixueTeachingSheetState extends State<QixueTeachingSheet> {
             hintText: '用自己的话写一遍判断依据',
           ),
         ),
-        const SizedBox(height: 8),
-        Row(
-          children: [
-            OutlinedButton(
-              onPressed: _recallSaved ? null : _saveRecall,
-              child: Text(_recallSaved ? '已保存' : '保存回忆'),
-            ),
-            const SizedBox(width: 12),
-            if (_recallSaved)
-              Text(
-                '已记录（不计入权威复测）',
-                style: theme.textTheme.bodySmall,
-              ),
-          ],
-        ),
       ],
+    );
+  }
+
+  /// 固定在面板底部的回忆保存栏（不随内容滚动，不被软键盘遮挡）
+  Widget _buildRecallBar(BuildContext context) {
+    final theme = Theme.of(context);
+    return Padding(
+      padding: const EdgeInsets.only(top: 8),
+      child: Row(
+        children: [
+          OutlinedButton(
+            onPressed: _recallSaved ? null : _saveRecall,
+            child: Text(_recallSaved ? '已保存' : '保存回忆'),
+          ),
+          const SizedBox(width: 12),
+          if (_recallSaved)
+            Text(
+              '已记录（不计入权威复测）',
+              style: theme.textTheme.bodySmall,
+            ),
+        ],
+      ),
     );
   }
 }
