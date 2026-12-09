@@ -11,9 +11,9 @@
 //   5 引用元数据原样保留，edition 缺失就不显示，不编造
 import 'dart:convert';
 
-import 'package:sqflite/sqflite.dart';
 
 import '../models/ai_search.dart';
+import '../repositories/question_search_repository.dart';
 import 'textbook_client.dart';
 
 /// 一条证据：来源可追溯，可点击定位。
@@ -152,51 +152,39 @@ class QixueEvidenceRetriever {
     required this.textbook,
     this.questionSearch,
     this.options = const QixueRetrievalOptions(),
-    this.questionDb,
   });
 
-  /// 已打开的题库数据库（按 bankId 索引）。
-  /// 为 null 时不检索本地题库。
-  final Map<String, Database>? questionDb;
-
-  /// 默认的本地题库检索：复用题库 SQLite，不经过任何模型。
-  /// 与 QuestionSearchRepository 用同一套 LIKE 条件。
-  static Future<List<Map<String, String>>> searchQuestionDbs(
-    Map<String, Database> dbs,
+  /// 本地题库检索：直接复用 QuestionSearchRepository.loadPage，
+  /// 不自行实现 SQL，避免与上游检索行为产生差异。
+  ///
+  /// 只读题库 SQLite，不调用任何生成模型。
+  static Future<List<Map<String, String>>> searchQuestionBank(
+    QuestionSearchRepository repo,
     String keyword,
   ) async {
     final term = keyword.trim();
-    if (term.isEmpty || dbs.isEmpty) return const [];
-    final pattern = '%$term%';
-    final out = <Map<String, String>>[];
-    for (final db in dbs.values) {
-      try {
-        final rows = await db.rawQuery(
-          '''
-          SELECT id, title, explain
-            FROM Question
-           WHERE title LIKE ?
-              OR public_title LIKE ?
-              OR option LIKE ?
-              OR restore LIKE ?
-              OR explain LIKE ?
-           ORDER BY id
-           LIMIT 5
-          ''',
-          [pattern, pattern, pattern, pattern, pattern],
-        );
-        for (final r in rows) {
+    if (term.isEmpty) return const [];
+    try {
+      final banks = await repo.listSearchBanks();
+      final offsets = {for (final b in banks) b.bankId: 0};
+      final page = await repo.loadPage(term, offsets);
+      final out = <Map<String, String>>[];
+      for (final results in page.values) {
+        for (final r in results) {
+          final explain = r.explain ?? '';
+          if (explain.isEmpty) continue;
           out.add({
-            'id': (r['id'] ?? '').toString(),
-            'title': (r['title'] ?? '').toString(),
-            'explain': (r['explain'] ?? '').toString(),
+            'id': r.questionId,
+            'title': r.title,
+            'explain': explain,
           });
+          if (out.length >= 5) return out;
         }
-      } catch (_) {
-        // 单个题库打不开不影响其他题库
       }
+      return out;
+    } catch (_) {
+      return const [];
     }
-    return out;
   }
 
   final TextbookGateway textbook;
@@ -395,13 +383,10 @@ class QixueEvidenceRetriever {
     QixueRetrievalStats stats,
   ) async {
     final fn = questionSearch;
-    final dbs = questionDb;
-    if (fn == null && (dbs == null || dbs.isEmpty)) return const [];
+    if (fn == null) return const [];
     try {
       stats.questionQueries++;
-      final rows = fn != null
-          ? await fn(query)
-          : await searchQuestionDbs(dbs!, query);
+      final rows = await fn(query);
       final out = <QixueEvidence>[];
       for (final row in rows) {
         final explain = row['explain'] ?? '';

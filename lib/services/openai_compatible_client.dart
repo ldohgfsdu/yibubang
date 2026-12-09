@@ -19,10 +19,8 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../models/ai_search.dart';
 import 'ai_search_client.dart';
 import 'qixue_evidence_retriever.dart';
+import '../repositories/question_search_repository.dart';
 import 'textbook_client.dart';
-import '../repositories/question_bank_repository.dart';
-import '../db/question_bank_manager.dart';
-import 'package:sqflite/sqflite.dart';
 
 /// API Key 存储抽象。
 ///
@@ -660,44 +658,20 @@ class AiRouterGateway implements AiSearchGateway, AiModelGateway {
                     ),
                   ),
             ) {
-    // 懒加载已启用的题库库，供本地证据检索使用。
-    // 打不开不影响生成，只是没有题库证据。
-    _openQuestionDbs();
-    // 未显式传入 retriever 时，构造后再接上本地题库回调，
-    // 这样回调能读到已打开的库（初始化列表中无法访问实例成员）。
+    // 未显式传入 retriever 时接上默认检索器。
+    // 题库检索复用 QuestionSearchRepository，不自行实现 SQL。
     if (retriever == null && thirdParty is OpenAiCompatibleClient) {
-      thirdParty.retriever =
-          QixueEvidenceRetriever(
+      thirdParty.retriever = QixueEvidenceRetriever(
         textbook: TextbookClient(),
         questionSearch: (kw) async =>
-            QixueEvidenceRetriever.searchQuestionDbs(questionDbs, kw),
+            QixueEvidenceRetriever.searchQuestionBank(_questionRepo, kw),
         options: const QixueRetrievalOptions(allowCloudTextbook: false),
       );
     }
   }
 
-  Map<String, Database> _questionDbs = const {};
-  Map<String, Database> get questionDbs => _questionDbs;
-
-
-  Future<void> _openQuestionDbs() async {
-    try {
-      final manager = QuestionBankDatabaseManager();
-      final banks = await QuestionBankRepository().listBanks();
-      final opened = <String, Database>{};
-      for (final b in banks) {
-        if (!b.isInstalled || !b.enabled) continue;
-        try {
-          opened[b.bankId] = await manager.openBank(b.bankId);
-        } catch (_) {
-          // 单个题库失败不影响其他
-        }
-      }
-      _questionDbs = opened;
-    } catch (_) {
-      _questionDbs = const {};
-    }
-  }
+  /// 复用现有题库检索 Repository，不重复实现 SQL
+  final QuestionSearchRepository _questionRepo = QuestionSearchRepository();
 
   final AiModelRegistry _registry;
 
