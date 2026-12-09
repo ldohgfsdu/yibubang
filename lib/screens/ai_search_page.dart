@@ -545,7 +545,17 @@ class _AiSearchPageState extends State<AiSearchPage>
     }
   }
 
-  @override
+  /// 回答头部的来源标签。
+  /// 第三方模型显示自定义显示名（取不到时退回 modelId），内置模型保持原文案。
+  String _modelLabel(AiTurn turn, AiSearchController ai) {
+    final id = turn.model;
+    if (id == null || !id.startsWith('custom-')) return '医不帮 AI';
+    for (final m in ai.modelCatalog?.models ?? const <AiAnswerModel>[]) {
+      if (m.id == id) return m.label;
+    }
+    return id;
+  }
+
   Widget build(BuildContext context) => MouseShortcutRegion(
     onShortcut: _handleMouseShortcut,
     child: _buildPage(context),
@@ -831,12 +841,26 @@ class _AiSearchPageState extends State<AiSearchPage>
                         : Row(
                             key: const ValueKey('ai_answer_header'),
                             children: [
-                              const GeminiMark(size: 20),
+                              // 第三方模型不能挂内置品牌标识：显示真实来源，
+                              // 否则用户会误以为是医不帮回答模型生成的。
+                              if (turn.model != null &&
+                                  turn.model!.startsWith('custom-'))
+                                Icon(
+                                  Icons.cloud_outlined,
+                                  size: 20,
+                                  color: scheme.onSurfaceVariant,
+                                )
+                              else
+                                const GeminiMark(size: 20),
                               const SizedBox(width: 8),
-                              Text(
-                                '医不帮 AI',
-                                style: theme.textTheme.labelLarge?.copyWith(
-                                  fontWeight: FontWeight.bold,
+                              Expanded(
+                                child: Text(
+                                  _modelLabel(turn, ai),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: theme.textTheme.labelLarge?.copyWith(
+                                    fontWeight: FontWeight.bold,
+                                  ),
                                 ),
                               ),
                             ],

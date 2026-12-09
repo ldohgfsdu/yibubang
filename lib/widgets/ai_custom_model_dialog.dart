@@ -434,21 +434,6 @@ class _CustomModelEditorState extends State<_CustomModelEditor> {
     Navigator.pop(context, model);
   }
 
-  /// 把平台异常翻译成可读原因，避免只显示 "PlatformException(...)"
-  String _explain(Object e) {
-    final s = e.toString();
-    if (s.contains('InvalidKeyException') || s.contains('KeyStore')) {
-      return '系统密钥库不可用，无法安全保存 API Key';
-    }
-    if (s.contains('BAD_DECRYPT') || s.contains('decrypt')) {
-      return '密钥库解密失败，可能需要重新配置';
-    }
-    if (s.contains('MissingPluginException')) {
-      return '安全存储插件未就绪，请重启应用后重试';
-    }
-    return s;
-  }
-
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
