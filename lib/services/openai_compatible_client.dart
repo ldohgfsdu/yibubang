@@ -19,6 +19,10 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../models/ai_search.dart';
 import 'ai_search_client.dart';
 import 'qixue_evidence_retriever.dart';
+import 'textbook_client.dart';
+import '../repositories/question_bank_repository.dart';
+import '../db/question_bank_manager.dart';
+import 'package:sqflite/sqflite.dart';
 
 /// API Key 存储抽象。
 ///
@@ -371,7 +375,8 @@ class OpenAiCompatibleClient implements AiSearchGateway {
   final AiModelRegistry registry;
 
   /// 证据检索器。为 null 时不注入任何证据，模型只凭自身知识回答。
-  final QixueEvidenceRetriever? retriever;
+  /// 可由路由网关在题库就绪后重绑。
+  QixueEvidenceRetriever? retriever;
   final http.Client Function() _clientFactory;
 
   http.Client? _active;
@@ -641,12 +646,58 @@ class AiRouterGateway implements AiSearchGateway, AiModelGateway {
     AiSearchGateway? builtin,
     AiSearchGateway? thirdParty,
     AiModelRegistry? registry,
+    QixueEvidenceRetriever? retriever,
   })  : _registry = registry ?? AiModelRegistry.instance,
         builtin = builtin ?? AiSearchClient(),
         thirdParty = thirdParty ??
             OpenAiCompatibleClient(
               registry: registry ?? AiModelRegistry.instance,
-            );
+              retriever: retriever ??
+                  QixueEvidenceRetriever(
+                    textbook: TextbookClient(),
+                    options: const QixueRetrievalOptions(
+                      allowCloudTextbook: false,
+                    ),
+                  ),
+            ) {
+    // 懒加载已启用的题库库，供本地证据检索使用。
+    // 打不开不影响生成，只是没有题库证据。
+    _openQuestionDbs();
+    // 未显式传入 retriever 时，构造后再接上本地题库回调，
+    // 这样回调能读到已打开的库（初始化列表中无法访问实例成员）。
+    if (retriever == null && thirdParty is OpenAiCompatibleClient) {
+      thirdParty.retriever =
+          QixueEvidenceRetriever(
+        textbook: TextbookClient(),
+        questionSearch: (kw) async =>
+            QixueEvidenceRetriever.searchQuestionDbs(questionDbs, kw),
+        options: const QixueRetrievalOptions(allowCloudTextbook: false),
+      );
+    }
+  }
+
+  Map<String, Database> _questionDbs = const {};
+  Map<String, Database> get questionDbs => _questionDbs;
+
+
+  Future<void> _openQuestionDbs() async {
+    try {
+      final manager = QuestionBankDatabaseManager();
+      final banks = await QuestionBankRepository().listBanks();
+      final opened = <String, Database>{};
+      for (final b in banks) {
+        if (!b.isInstalled || !b.enabled) continue;
+        try {
+          opened[b.bankId] = await manager.openBank(b.bankId);
+        } catch (_) {
+          // 单个题库失败不影响其他
+        }
+      }
+      _questionDbs = opened;
+    } catch (_) {
+      _questionDbs = const {};
+    }
+  }
 
   final AiModelRegistry _registry;
 

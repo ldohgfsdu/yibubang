@@ -11,6 +11,8 @@
 //   5 引用元数据原样保留，edition 缺失就不显示，不编造
 import 'dart:convert';
 
+import 'package:sqflite/sqflite.dart';
+
 import '../models/ai_search.dart';
 import 'textbook_client.dart';
 
@@ -150,7 +152,52 @@ class QixueEvidenceRetriever {
     required this.textbook,
     this.questionSearch,
     this.options = const QixueRetrievalOptions(),
+    this.questionDb,
   });
+
+  /// 已打开的题库数据库（按 bankId 索引）。
+  /// 为 null 时不检索本地题库。
+  final Map<String, Database>? questionDb;
+
+  /// 默认的本地题库检索：复用题库 SQLite，不经过任何模型。
+  /// 与 QuestionSearchRepository 用同一套 LIKE 条件。
+  static Future<List<Map<String, String>>> searchQuestionDbs(
+    Map<String, Database> dbs,
+    String keyword,
+  ) async {
+    final term = keyword.trim();
+    if (term.isEmpty || dbs.isEmpty) return const [];
+    final pattern = '%$term%';
+    final out = <Map<String, String>>[];
+    for (final db in dbs.values) {
+      try {
+        final rows = await db.rawQuery(
+          '''
+          SELECT id, title, explain
+            FROM Question
+           WHERE title LIKE ?
+              OR public_title LIKE ?
+              OR option LIKE ?
+              OR restore LIKE ?
+              OR explain LIKE ?
+           ORDER BY id
+           LIMIT 5
+          ''',
+          [pattern, pattern, pattern, pattern, pattern],
+        );
+        for (final r in rows) {
+          out.add({
+            'id': (r['id'] ?? '').toString(),
+            'title': (r['title'] ?? '').toString(),
+            'explain': (r['explain'] ?? '').toString(),
+          });
+        }
+      } catch (_) {
+        // 单个题库打不开不影响其他题库
+      }
+    }
+    return out;
+  }
 
   final TextbookGateway textbook;
 
@@ -348,10 +395,13 @@ class QixueEvidenceRetriever {
     QixueRetrievalStats stats,
   ) async {
     final fn = questionSearch;
-    if (fn == null) return const [];
+    final dbs = questionDb;
+    if (fn == null && (dbs == null || dbs.isEmpty)) return const [];
     try {
       stats.questionQueries++;
-      final rows = await fn(query);
+      final rows = fn != null
+          ? await fn(query)
+          : await searchQuestionDbs(dbs!, query);
       final out = <QixueEvidence>[];
       for (final row in rows) {
         final explain = row['explain'] ?? '';

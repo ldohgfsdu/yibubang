@@ -5,6 +5,8 @@ import '../db/database_helper.dart';
 import '../models/ai_search.dart';
 import 'ai_search_client.dart';
 import 'openai_compatible_client.dart';
+import 'qixue_evidence_retriever.dart';
+import 'textbook_client.dart';
 
 class AiSearchController extends ChangeNotifier {
   final AiSearchStore store;
@@ -24,6 +26,9 @@ class AiSearchController extends ChangeNotifier {
   /// 最近一次生成的 token 用量（第三方服务商返回时才填，未返回保持 null，
   /// 不以估算值代替）
   Map<String, dynamic>? lastUsage;
+
+  /// 最近一次证据检索的统计：请求次数、命中、上下文大小、耗时
+  Map<String, dynamic>? lastRetrieval;
   String get selectedModel => gateway is AiModelGateway
       ? (gateway as AiModelGateway).selectedModel
       : 'stable';
@@ -100,7 +105,18 @@ class AiSearchController extends ChangeNotifier {
 
   AiSearchController({AiSearchStore? store, AiSearchGateway? gateway})
     : store = store ?? AiSearchStore(),
-      gateway = gateway ?? AiRouterGateway();
+      // 默认装配证据检索器。allowCloudTextbook 保持 false：
+      // 云端教材外发授权未确认前，真实教材片段不进入第三方 prompt，
+      // 只用本地题库证据与合成片段。
+      gateway = gateway ??
+          AiRouterGateway(
+            retriever: QixueEvidenceRetriever(
+              textbook: TextbookClient(),
+              options: const QixueRetrievalOptions(
+                allowCloudTextbook: false,
+              ),
+            ),
+          );
   void _notify() {
     if (!_disposed) notifyListeners();
   }
@@ -309,6 +325,10 @@ class AiSearchController extends ChangeNotifier {
             break;
           case 'quota':
             quota = AiQuota.fromJson(event.data);
+            break;
+          case 'retrieval':
+            // 检索成本记录：请求次数、命中数、上下文大小、耗时
+            lastRetrieval = Map<String, dynamic>.from(event.data);
             break;
           case 'citations':
             turn.citations = (event.data['items'] as List)
