@@ -162,6 +162,12 @@ class QixueEvidenceRetriever {
   /// 不自行实现 SQL，避免与上游检索行为产生差异。
   ///
   /// 只读题库 SQLite，不调用任何生成模型。
+  ///
+  /// 上游 loadPage 是 `LIKE '%term%'` 整串包含匹配：自然语言长问句
+  /// （如「细胞膜流动镶嵌模型中，磷脂双分子层的作用是什么？」）整句必然落空。
+  /// 真机 r10 实测：question_queries=1 但 raw_hits=0，证据未注入，模型只能裸答。
+  /// 因此降级为多候选词检索：先整句与标点子句，无命中再走 3/2 字滑窗，
+  /// 滑窗粒度与 keywordCoverage 同源，保证「检索到了」与「相关性初筛」口径一致。
   static Future<List<Map<String, String>>> searchQuestionBank(
     QuestionSearchRepository repo,
     String keyword,
@@ -171,26 +177,116 @@ class QixueEvidenceRetriever {
     try {
       final banks = await repo.listSearchBanks();
       final offsets = {for (final b in banks) b.bankId: 0};
-      final page = await repo.loadPage(term, offsets);
-      final out = <Map<String, String>>[];
-      for (final results in page.values) {
-        for (final r in results) {
-          final explain = r.explain ?? '';
-          if (explain.isEmpty) continue;
-          out.add({
-            'id': r.questionId,
-            'title': r.title,
-            'explain': explain,
-          });
-          if (out.length >= 5) return out;
-        }
-      }
-      return out;
+      return await searchWithTerms(
+        (t) async {
+          final page = await repo.loadPage(t, offsets);
+          final rows = <Map<String, String>>[];
+          for (final results in page.values) {
+            for (final r in results) {
+              final explain = r.explain ?? '';
+              if (explain.isEmpty) continue;
+              rows.add({
+                'id': r.questionId,
+                'title': r.title,
+                'explain': explain,
+              });
+            }
+          }
+          return rows;
+        },
+        term,
+      );
     } catch (e) {
       // 不静默吞异常：记录到统计，供调试定位断点
       _lastQuestionError = e.toString();
       return const [];
     }
+  }
+
+  /// 单次题库检索返回的证据条数上限（与既有行为一致）。
+  static const int maxQuestionEvidence = 5;
+
+  /// 滑窗候选词上限：控制单次检索的 SQL 次数硬上限。
+  /// 3 字 + 2 字滑窗对长问句会超过 40 个，这里给足覆盖；
+  /// 实际扫描量由 [searchWithTerms] 的「够数即停」控制。
+  static const int maxQuestionTerms = 48;
+
+  /// 多候选词检索 + 按 questionId 去重 + 按命中候选词次数降序。
+  ///
+  /// 抽成接收 [probe] 的纯逻辑，便于在不依赖真实 SQLite 的情况下断言降级行为。
+  static Future<List<Map<String, String>>> searchWithTerms(
+    Future<List<Map<String, String>>> Function(String term) probe,
+    String keyword,
+  ) async {
+    final term = keyword.trim();
+    if (term.isEmpty) return const [];
+
+    final rows = <String, Map<String, String>>{};
+    final hits = <String, int>{};
+
+    Future<void> run(List<String> terms, {bool stopWhenEnough = false}) async {
+      for (final t in terms) {
+        for (final row in await probe(t)) {
+          final id = row['id'] ?? '';
+          if (id.isEmpty) continue;
+          rows.putIfAbsent(id, () => row);
+          hits[id] = (hits[id] ?? 0) + 1;
+        }
+        // 滑窗层够数即停：再跑只会增加全表扫描，证据已由后续相关性初筛收敛
+        if (stopWhenEnough && rows.length >= maxQuestionEvidence) return;
+      }
+    }
+
+    // 精确层：整句与标点子句。短关键词场景一次即命中，不额外扫描。
+    await run(preciseQuestionTerms(term));
+    // 滑窗层：仅在精确层无命中时启用，避免短词场景多做无谓的 LIKE 全表扫描。
+    if (rows.isEmpty) {
+      await run(gramQuestionTerms(term), stopWhenEnough: true);
+    }
+
+    final ids = rows.keys.toList()
+      ..sort((a, b) {
+        final byHits = (hits[b] ?? 0).compareTo(hits[a] ?? 0);
+        return byHits != 0 ? byHits : a.compareTo(b);
+      });
+    return ids.take(maxQuestionEvidence).map((id) => rows[id]!).toList();
+  }
+
+  /// 精确层候选词：整句 + 按标点切分的子句（长度 ≥ 2，长子句优先）。
+  static List<String> preciseQuestionTerms(String keyword) {
+    final q = keyword.trim();
+    if (q.isEmpty) return const [];
+    final out = <String>[q];
+    final seen = <String>{q};
+    final clauses = q
+        .replaceAll(RegExp(r'''[\s，。？！、；：,.;:?!（）()【】\[\]「」“”"'—-]+'''), ' ')
+        .split(' ')
+        .where((s) => s.length >= 2)
+        .toList()
+      ..sort((a, b) => b.length.compareTo(a.length));
+    for (final c in clauses) {
+      if (seen.add(c)) out.add(c);
+    }
+    return out;
+  }
+
+  /// 滑窗层候选词：3 字滑窗（术语粒度）优先，2 字滑窗兜底。
+  static List<String> gramQuestionTerms(String keyword) {
+    final q = keyword.trim();
+    if (q.isEmpty) return const [];
+    final out = <String>[];
+    final seen = <String>{};
+    void add(String t) {
+      if (seen.add(t)) out.add(t);
+    }
+
+    for (var i = 0; i + 3 <= q.length; i++) {
+      add(q.substring(i, i + 3));
+    }
+    for (var i = 0; i + 2 <= q.length; i++) {
+      add(q.substring(i, i + 2));
+    }
+    return out.take(maxQuestionTerms).toList();
   }
 
   /// 最近一次题库检索异常（调试用）
