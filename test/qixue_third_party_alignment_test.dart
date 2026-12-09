@@ -51,6 +51,48 @@ class _NoTextbook implements TextbookGateway {
   void dispose() {}
 }
 
+class _HitTextbook implements TextbookGateway {
+  int calls = 0;
+  @override
+  Future<List<Map<String, dynamic>>> books() async => const [];
+  @override
+  Future<TextbookResults> search(String q,
+      {String bookId = '', String pageToken = ''}) async {
+    calls++;
+    return TextbookResults(
+      [
+        TextbookHit(
+          AiCitation(
+            number: 1,
+            questionId: '',
+            title: '生理学 · PDF第102页',
+            kind: 'textbook',
+            bookId: 'tb_f1f3a0100524',
+            bookTitle: '生理学',
+            sourceVersion: '9d6423f99687a487',
+            printedPage: '75',
+            imageKey:
+                'textbooks/tb_f1f3a0100524/9d6423f99687a487/pages/0102.webp',
+            pdfPage: 102,
+            pageCount: 466,
+          ),
+          '第三章 血 液 （二）凝血过程 血液凝固是由凝血因子按一定顺序相继激活',
+        ),
+      ],
+      '',
+      const AiQuota(remaining: 199, limit: 200, day: 'd'),
+    );
+  }
+  @override
+  Future<Map<String, dynamic>> page(AiCitation c, int p) async => const {};
+  @override
+  Future<Map<String, dynamic>> thumbnail(AiCitation c) async => const {};
+  @override
+  void invalidateSession() {}
+  @override
+  void dispose() {}
+}
+
 class _Srv {
   _Srv(this.server, this.captured);
   final HttpServer server;
@@ -332,6 +374,74 @@ void main() {
       expect(asked.first, contains('细胞膜'));
       // 补充词是子句，不是整句
       expect(asked.skip(1).any((k) => k.length < 30), isTrue);
+    });
+
+    test('A6b 无标点问题也能触发补充检索', () async {
+      SharedPreferences.setMockInitialValues({'ai_search_rephrase': true});
+      final srv = await serveSse([
+        jsonEncode({
+          'choices': [
+            {
+              'delta': {'content': 'x'},
+              'index': 0,
+            }
+          ],
+        }),
+      ]);
+      final asked = <String>[];
+      final retriever = QixueEvidenceRetriever(
+        textbook: _NoTextbook(),
+        questionSearch: (kw) async {
+          asked.add(kw);
+          return const [];
+        },
+        options: const QixueRetrievalOptions(allowCloudTextbook: false),
+      );
+      final c = OpenAiCompatibleClient(registry: reg, retriever: retriever)
+        ..selectedCustomId = 'custom-1';
+      final events = await c
+          .search('内源性与外源性凝血途径的启动差异', const [], 'r1')
+          .toList();
+      await srv.close();
+
+      final st = events.firstWhere((e) => e.type == 'retrieval').data;
+      // 真机 r14 实测：这句话无标点，子句为空导致 supplement_rounds=0，
+      // 改写设置形同未生效。修复后必须退回 3 字滑窗。
+      expect(st['supplement_rounds'], greaterThan(0));
+      expect(asked.length, greaterThan(1));
+    });
+
+    test('A10 补充检索不重复打云端教材（省配额）', () async {
+      SharedPreferences.setMockInitialValues({'ai_search_rephrase': true});
+      final srv = await serveSse([
+        jsonEncode({
+          'choices': [
+            {
+              'delta': {'content': 'x'},
+              'index': 0,
+            }
+          ],
+        }),
+      ]);
+      final tb = _HitTextbook();
+      final retriever = QixueEvidenceRetriever(
+        textbook: tb,
+        questionSearch: (kw) async => const [],
+        options: const QixueRetrievalOptions(allowCloudTextbook: true),
+      );
+      final c = OpenAiCompatibleClient(registry: reg, retriever: retriever)
+        ..selectedCustomId = 'custom-1';
+      final events = await c
+          .search('细胞膜流动镶嵌模型中，磷脂双分子层的作用', const [], 'r1')
+          .toList();
+      await srv.close();
+
+      final st = events.firstWhere((e) => e.type == 'retrieval').data;
+      // 真机 r14 实测第 2 问 textbook_requests=2，多耗 1 次云端配额
+      expect(tb.calls, 1, reason: '教材已有证据时补充检索不得重复打云端');
+      expect(st['textbook_requests'], 1);
+      expect(st['supplement_rounds'], greaterThan(0),
+          reason: '题库补充检索仍要执行');
     });
   });
 

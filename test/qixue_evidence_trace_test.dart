@@ -57,7 +57,9 @@ void main() {
   late AiModelRegistry reg;
 
   setUp(() {
-    SharedPreferences.setMockInitialValues({});
+    // 本文件验证「初次检索」的证据链路，关闭问题改写以固定为单轮检索；
+    // 补充检索行为由 qixue_third_party_alignment_test.dart 的 A5/A6 覆盖。
+    SharedPreferences.setMockInitialValues({'ai_search_rephrase': false});
     reg = AiModelRegistry.withKeyStore(MemKeys());
   });
 

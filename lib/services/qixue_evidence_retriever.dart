@@ -297,11 +297,16 @@ class QixueEvidenceRetriever {
   /// 内置由服务端用查询改写模型生成；第三方路径不额外调用生成模型，
   /// 避免多一次请求与 Token 消耗，改用标点子句作为补充检索词。
   /// 只在问题改写开启时使用，最多 [max] 个。
+  ///
+  /// 问题没有标点时子句为空（真机 r14 实测「内源性与外源性凝血途径的启动差异」
+  /// 导致 supplement_rounds=0，改写设置形同未生效），此时退回 3 字滑窗。
   static List<String> supplementKeywordsFor(String query, {int max = 2}) {
     final q = query.trim();
     if (q.isEmpty) return const [];
     // preciseQuestionTerms 首项是整句（初次检索已用），其余为子句
-    return preciseQuestionTerms(q).skip(1).take(max).toList();
+    final clauses = preciseQuestionTerms(q).skip(1).toList();
+    if (clauses.isNotEmpty) return clauses.take(max).toList();
+    return gramQuestionTerms(q).where((t) => t.length >= 3).take(max).toList();
   }
 
   /// 精确层候选词：整句 + 按标点切分的子句（长度 ≥ 2，长子句优先）。
@@ -444,7 +449,11 @@ class QixueEvidenceRetriever {
         if (_effective(collected, query) >= options.maxEvidence) break;
         round++;
         stats.supplementRounds++;
-        if (options.allowCloudTextbook) {
+        // 云端教材已有证据时不再重复检索：每次消耗配额且服务端已按相关性
+        // 排序（真机 r14 实测第 2 问 textbook_requests=2，多耗 1 次配额）。
+        // 补充检索只补本地题库：零配额、零网络。
+        if (options.allowCloudTextbook &&
+            !collected.any((e) => e.kind == 'textbook')) {
           collected.addAll(await _searchTextbook(kw, stats));
         }
         collected.addAll(await _searchQuestions(kw, stats));
@@ -535,10 +544,12 @@ class QixueEvidenceRetriever {
         relevance: rel,
       );
 
-  int _effective(List<QixueEvidence> list, String query) =>
-      list.where((e) => keywordCoverage(query, '${e.title} ${e.snippet}') >=
-              options.minRelevance)
-          .length;
+  int _effective(List<QixueEvidence> list, String query) => list.where((e) {
+        // 教材由云端按相关性排序，不做客户端覆盖率判断（与初筛口径一致）
+        if (e.kind == 'textbook') return true;
+        return keywordCoverage(query, '${e.title} ${e.snippet}') >=
+            options.minRelevance;
+      }).length;
 
   Future<List<QixueEvidence>> _searchTextbook(
     String query,
