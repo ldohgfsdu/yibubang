@@ -1,0 +1,421 @@
+// 第三方模型证据检索（G0.5-B）
+//
+// 目标：让第三方模型在不经过医不帮内置生成模型的前提下，
+// 拿到可验证的教材片段与本地题库证据，并产出可点击定位的引用。
+//
+// 设计约束：
+//   1 复用现有 TextbookClient 与本地 SQLite 题库，不新建检索系统
+//   2 不调用任何生成模型（检索与生成彻底分离）
+//   3 云端教材内容外发授权未确认前，默认不外发；用合成片段验证链路
+//   4 检索次数有上限：初次 1 次 + 最多补充 2 次
+//   5 引用元数据原样保留，edition 缺失就不显示，不编造
+import 'dart:convert';
+
+import '../models/ai_search.dart';
+import 'textbook_client.dart';
+
+/// 一条证据：来源可追溯，可点击定位。
+class QixueEvidence {
+  const QixueEvidence({
+    required this.kind,
+    required this.title,
+    required this.snippet,
+    this.bookId = '',
+    this.bookTitle = '',
+    this.sourceVersion = '',
+    this.edition = '',
+    this.printedPage = '',
+    this.pdfPage = 0,
+    this.sourceIds = const [],
+    this.questionId = '',
+    this.needsReview = false,
+    this.relevance = 0,
+  });
+
+  /// 'textbook' | 'question'
+  final String kind;
+  final String title;
+  final String snippet;
+  final String bookId;
+  final String bookTitle;
+  final String sourceVersion;
+  final String edition;
+  final String printedPage;
+  final int pdfPage;
+  final List<String> sourceIds;
+  final String questionId;
+  final bool needsReview;
+
+  /// 轻量初筛得分，仅用于排序与截断，**不是**最终相关性判断。
+  final double relevance;
+
+  /// 去重身份：bookId + sourceVersion + pdfPage
+  /// 比「书名+页码」可靠，避免不同教材版本被错误合并。
+  String get dedupKey {
+    if (kind == 'question') return 'q:$questionId';
+    return 't:$bookId|$sourceVersion|$pdfPage';
+  }
+
+  /// 引用编号文本，供 prompt 使用
+  String get citationTag {
+    if (kind == 'question') return 'Q:$questionId';
+    final p = printedPage.isNotEmpty ? 'p$printedPage' : 'PDF p$pdfPage';
+    return '${bookTitle.isEmpty ? bookId : bookTitle} $p';
+  }
+
+  /// 转成 AiCitation，复用现有引用点击与阅读页组件
+  AiCitation toCitation(int number) => AiCitation(
+        number: number,
+        questionId: questionId,
+        title: title,
+        sourceIds: sourceIds,
+        kind: kind,
+        bookId: bookId,
+        bookTitle: bookTitle,
+        sourceVersion: sourceVersion,
+        edition: edition,
+        printedPage: printedPage,
+        pdfPage: pdfPage,
+        needsReview: needsReview,
+      );
+}
+
+/// 检索统计，用于记录实际调用成本。
+class QixueRetrievalStats {
+  QixueRetrievalStats();
+
+  int textbookRequests = 0;
+  int questionQueries = 0;
+  int supplementRounds = 0;
+  int rawHits = 0;
+  int afterDedup = 0;
+  int afterFilter = 0;
+  int contextChars = 0;
+  int elapsedMs = 0;
+  String? error;
+
+  /// 教材检索失败原因（单独记录，不影响题库证据）
+  String? textbookError;
+
+  /// 题库检索失败原因
+  String? questionError;
+
+  Map<String, dynamic> toJson() => {
+        'textbook_requests': textbookRequests,
+        'question_queries': questionQueries,
+        'supplement_rounds': supplementRounds,
+        'raw_hits': rawHits,
+        'after_dedup': afterDedup,
+        'after_filter': afterFilter,
+        'context_chars': contextChars,
+        'elapsed_ms': elapsedMs,
+        if (error != null) 'error': error,
+        if (textbookError != null) 'textbook_error': textbookError,
+        if (questionError != null) 'question_error': questionError,
+      };
+}
+
+/// 检索配置
+class QixueRetrievalOptions {
+  const QixueRetrievalOptions({
+    this.maxSupplements = 2,
+    this.maxEvidence = 5,
+    this.minRelevance = 0.12,
+    this.snippetChars = 900,
+    this.allowCloudTextbook = false,
+    this.syntheticOnly = false,
+  });
+
+  /// 最多补充检索次数（不含初次）
+  final int maxSupplements;
+
+  /// 送入 prompt 的证据条数上限。**按需选取，不强行凑满**
+  final int maxEvidence;
+
+  /// 初筛阈值，低于此值丢弃
+  final double minRelevance;
+
+  final int snippetChars;
+
+  /// 云端教材是否允许外发给第三方模型。
+  /// 服务方授权未确认前必须为 false，此时云端片段只做本地展示、不进 prompt。
+  final bool allowCloudTextbook;
+
+  /// 为 true 时只使用合成片段（外发链路验证用）
+  final bool syntheticOnly;
+}
+
+class QixueEvidenceRetriever {
+  QixueEvidenceRetriever({
+    required this.textbook,
+    this.questionSearch,
+    this.options = const QixueRetrievalOptions(),
+  });
+
+  final TextbookGateway textbook;
+
+  /// 本地题库检索回调：返回 (questionId, title, explain) 三元组。
+  /// 由调用方注入，避免本层直接依赖数据库管理器。
+  final Future<List<Map<String, String>>> Function(String keyword)?
+      questionSearch;
+
+  final QixueRetrievalOptions options;
+
+  /// 合成片段：用于在云端教材授权未确认时验证外发链路。
+  /// 内容为虚构教学示例，不对应任何真实教材页码。
+  static const List<QixueEvidence> syntheticSamples = [
+    QixueEvidence(
+      kind: 'textbook',
+      title: '合成示例：细胞膜结构',
+      bookTitle: '合成教材（链路验证用）',
+      bookId: 'syn-book-1',
+      sourceVersion: 'syn-v1',
+      printedPage: '12',
+      pdfPage: 20,
+      sourceIds: ['syn-0001'],
+      snippet:
+          '【合成片段，仅用于验证证据注入链路，不对应真实教材】'
+          '流动镶嵌模型认为磷脂双分子层构成膜的基本骨架，'
+          '蛋白质镶嵌其中并可移动；胆固醇调节膜流动性而非使其刚性化。',
+    ),
+    QixueEvidence(
+      kind: 'question',
+      title: '合成示例：跨膜运输方式',
+      questionId: 'SYN-DEMO-2',
+      sourceIds: ['syn-0002'],
+      snippet:
+          '【合成片段，仅用于验证证据注入链路】'
+          '单纯扩散、易化扩散、主动转运属于跨膜运输；'
+          '胞吞作用属于膜泡运输，不属于跨膜运输。',
+    ),
+  ];
+
+  /// 关键词覆盖率初筛。
+  ///
+  /// 只用于排序与截断，**不是**最终相关性评分：
+  /// 医学同义词、缩写、相似疾病干扰需要模型在 prompt 内自行判断。
+  static double keywordCoverage(String query, String text) {
+    if (query.isEmpty || text.isEmpty) return 0;
+    final q = query.toLowerCase();
+    final t = text.toLowerCase();
+
+    // 中文没有空格，整句会被当成一个 term，命中率恒为 0/1。
+    // 因此统一用 2 字滑窗（CJK 友好的粗粒度匹配）。
+    // 英文/缩写也按 2 字符滑窗，对短词足够，且不会因为分词失败而漏判。
+    final grams = <String>{};
+    for (var i = 0; i + 2 <= q.length; i++) {
+      grams.add(q.substring(i, i + 2));
+    }
+    if (grams.isEmpty) {
+      // 查询只有 1 个字符时退化为包含判断
+      return t.contains(q) ? 1.0 : 0.0;
+    }
+    final hit = grams.where(t.contains).length;
+    return hit / grams.length;
+  }
+
+  /// 检索主流程：初次检索 → 不足时最多补充 2 次 → 去重 → 初筛 → 截断
+  Future<(List<QixueEvidence>, QixueRetrievalStats)> retrieve(
+    String query, {
+    List<String> supplementKeywords = const [],
+  }) async {
+    final stats = QixueRetrievalStats();
+    final sw = Stopwatch()..start();
+    final collected = <QixueEvidence>[];
+
+    try {
+      if (options.syntheticOnly) {
+        final picked = List<QixueEvidence>.of(syntheticSamples);
+        stats.afterDedup = picked.length;
+        stats.afterFilter = picked.length;
+        stats.contextChars = picked.fold<int>(
+          0,
+          (s, e) => s + e.snippet.length + e.citationTag.length,
+        );
+        stats.elapsedMs = sw.elapsedMilliseconds;
+        return (picked, stats);
+      }
+
+      // ---- 初次检索 ----
+      collected.addAll(await _searchTextbook(query, stats));
+      collected.addAll(await _searchQuestions(query, stats));
+
+      // ---- 补充检索：只在有效证据不足时进行 ----
+      var round = 0;
+      for (final kw in supplementKeywords) {
+        if (round >= options.maxSupplements) break;
+        if (_effective(collected, query) >= options.maxEvidence) break;
+        round++;
+        stats.supplementRounds++;
+        collected.addAll(await _searchTextbook(kw, stats));
+        collected.addAll(await _searchQuestions(kw, stats));
+      }
+
+      // ---- 去重（bookId + sourceVersion + pdfPage）----
+      final seen = <String>{};
+      final deduped = <QixueEvidence>[];
+      for (final e in collected) {
+        if (seen.add(e.dedupKey)) deduped.add(e);
+      }
+      stats.afterDedup = deduped.length;
+
+      // ---- 初筛 + 授权过滤 + 排序 ----
+      final scored = <QixueEvidence>[];
+      for (final e in deduped) {
+        final rel = keywordCoverage(query, '${e.title} ${e.snippet}');
+        if (rel < options.minRelevance) continue;
+        // 云端教材授权未确认：不进 prompt
+        if (e.kind == 'textbook' && !options.allowCloudTextbook) continue;
+        scored.add(_withRelevance(e, rel));
+      }
+      scored.sort((a, b) => b.relevance.compareTo(a.relevance));
+
+      // 按需选取，不凑满
+      final picked = scored.take(options.maxEvidence).toList();
+      stats.afterFilter = picked.length;
+      stats.contextChars = picked.fold<int>(
+        0,
+        (s, e) => s + e.snippet.length + e.citationTag.length,
+      );
+      stats.elapsedMs = sw.elapsedMilliseconds;
+      return (picked, stats);
+    } catch (e) {
+      stats.error = e.toString();
+      stats.elapsedMs = sw.elapsedMilliseconds;
+      // 检索失败返回空证据，交给上层明确告知模型「无依据」，不静默编造
+      return (const <QixueEvidence>[], stats);
+    }
+  }
+
+  QixueEvidence _withRelevance(QixueEvidence e, double rel) => QixueEvidence(
+        kind: e.kind,
+        title: e.title,
+        snippet: e.snippet,
+        bookId: e.bookId,
+        bookTitle: e.bookTitle,
+        sourceVersion: e.sourceVersion,
+        edition: e.edition,
+        printedPage: e.printedPage,
+        pdfPage: e.pdfPage,
+        sourceIds: e.sourceIds,
+        questionId: e.questionId,
+        needsReview: e.needsReview,
+        relevance: rel,
+      );
+
+  int _effective(List<QixueEvidence> list, String query) =>
+      list.where((e) => keywordCoverage(query, '${e.title} ${e.snippet}') >=
+              options.minRelevance)
+          .length;
+
+  Future<List<QixueEvidence>> _searchTextbook(
+    String query,
+    QixueRetrievalStats stats,
+  ) async {
+    final out = <QixueEvidence>[];
+    try {
+      stats.textbookRequests++;
+      final r = await textbook.search(query);
+      stats.rawHits += r.items.length;
+      for (final hit in r.items) {
+        final c = hit.citation;
+        out.add(QixueEvidence(
+          kind: 'textbook',
+          title: c.title,
+          snippet: hit.snippet.length > options.snippetChars
+              ? hit.snippet.substring(0, options.snippetChars)
+              : hit.snippet,
+          bookId: c.bookId,
+          bookTitle: c.bookTitle,
+          sourceVersion: c.sourceVersion,
+          edition: c.edition,
+          printedPage: c.printedPage,
+          pdfPage: c.pdfPage,
+          sourceIds: c.sourceIds,
+          needsReview: c.needsReview,
+        ));
+      }
+    } catch (e) {
+      // 教材服务不可用不阻断题库证据：单一来源失败必须隔离，
+      // 否则会连带拖垮整个检索链路。
+      stats.textbookError = e.toString();
+    }
+    return out;
+  }
+
+  Future<List<QixueEvidence>> _searchQuestions(
+    String query,
+    QixueRetrievalStats stats,
+  ) async {
+    final fn = questionSearch;
+    if (fn == null) return const [];
+    try {
+      stats.questionQueries++;
+      final rows = await fn(query);
+      final out = <QixueEvidence>[];
+      for (final row in rows) {
+        final explain = row['explain'] ?? '';
+        if (explain.isEmpty) continue;
+        out.add(QixueEvidence(
+          kind: 'question',
+          title: row['title'] ?? '',
+          questionId: row['id'] ?? '',
+          snippet: explain.length > options.snippetChars
+              ? explain.substring(0, options.snippetChars)
+              : explain,
+          sourceIds: [row['id'] ?? ''],
+        ));
+      }
+      stats.rawHits += out.length;
+      return out;
+    } catch (e) {
+      stats.questionError = e.toString();
+      return const [];
+    }
+  }
+
+  /// 组装证据 prompt。
+  ///
+  /// 每条证据带编号与来源标注，让模型能自行判断该不该引用；
+  /// 明确禁止编造引用。
+  static String buildEvidencePrompt(
+    String question,
+    List<QixueEvidence> evidence, {
+    bool synthetic = false,
+  }) {
+    if (evidence.isEmpty) {
+      return '用户问题：$question\n\n'
+          '当前没有可用的检索证据。请直接回答，并明确说明你没有教材或题库依据，'
+          '不要编造任何引用、页码或教材名称。';
+    }
+    final b = StringBuffer();
+    b.writeln('用户问题：$question');
+    b.writeln();
+    b.writeln('以下是检索到的证据${synthetic ? '（合成片段，仅用于链路验证）' : ''}。');
+    b.writeln('引用规则：');
+    b.writeln('1. 只能引用下面列出的证据，用 [编号] 标注来源');
+    b.writeln('2. 证据与问题不相关时不要引用，也不要为了凑数而引用');
+    b.writeln('3. 严禁编造证据中不存在的教材名称、页码或结论');
+    b.writeln('4. 证据不足以回答时，明确说明缺什么');
+    b.writeln();
+    for (var i = 0; i < evidence.length; i++) {
+      final e = evidence[i];
+      b.writeln('[${i + 1}] 来源：${e.citationTag}'
+          '${e.edition.isNotEmpty ? '（${e.edition}）' : ''}');
+      if (e.title.isNotEmpty) b.writeln('标题：${e.title}');
+      b.writeln('内容：${e.snippet}');
+      b.writeln();
+    }
+    return b.toString();
+  }
+
+  /// 把证据转成引用列表，复用现有 AiCitation
+  static List<AiCitation> toCitations(List<QixueEvidence> evidence) {
+    return [
+      for (var i = 0; i < evidence.length; i++) evidence[i].toCitation(i + 1),
+    ];
+  }
+
+  /// 统计 JSON，便于日志与验收
+  static String statsJson(QixueRetrievalStats s) => jsonEncode(s.toJson());
+}

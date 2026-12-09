@@ -624,7 +624,10 @@ class _TextbookSearchPageState extends State<TextbookSearchPage>
                       Icon(Icons.bolt_rounded, size: 14, color: scheme.primary),
                       const SizedBox(width: 4),
                       Text(
-                        quota == null ? '每日 200 次' : '今日剩余 ${quota!.remaining}',
+                        // 额度未知时（remaining < 0）不显示具体数字，避免误读
+                        quota == null || quota!.remaining < 0
+                            ? '每日 200 次'
+                            : '今日剩余 ${quota!.remaining}',
                         style: theme.textTheme.labelMedium?.copyWith(
                           fontWeight: FontWeight.w600,
                           color: scheme.onSurfaceVariant,

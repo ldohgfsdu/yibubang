@@ -548,12 +548,14 @@ class _AiSearchPageState extends State<AiSearchPage>
   /// 回答头部的来源标签。
   /// 第三方模型显示自定义显示名（取不到时退回 modelId），内置模型保持原文案。
   String _modelLabel(AiTurn turn, AiSearchController ai) {
-    final id = turn.model;
-    if (id == null || !id.startsWith('custom-')) return '医不帮 AI';
-    for (final m in ai.modelCatalog?.models ?? const <AiAnswerModel>[]) {
-      if (m.id == id) return m.label;
-    }
-    return id;
+    // 内置模型：保持原文案
+    if (turn.customConfigId == null) return '医不帮 AI';
+    // 第三方：显示「配置名 · 实际模型」，取不到配置名时只显示模型
+    final actual = turn.model ?? '';
+    final name = turn.modelLabel;
+    if (name == null || name.isEmpty) return actual;
+    if (name == actual) return name;
+    return '$name · $actual';
   }
 
   Widget build(BuildContext context) => MouseShortcutRegion(
@@ -843,8 +845,7 @@ class _AiSearchPageState extends State<AiSearchPage>
                             children: [
                               // 第三方模型不能挂内置品牌标识：显示真实来源，
                               // 否则用户会误以为是医不帮回答模型生成的。
-                              if (turn.model != null &&
-                                  turn.model!.startsWith('custom-'))
+                              if (turn.customConfigId != null)
                                 Icon(
                                   Icons.cloud_outlined,
                                   size: 20,
@@ -1292,7 +1293,11 @@ class _AiSearchPageState extends State<AiSearchPage>
                     color: scheme.onSurfaceVariant,
                   ),
                 ),
-                if (ai.quota != null) ...[
+                // 第三方模型额度由服务商掌握，应用侧拿不到。
+                // 负数是「未知」哨兵，绝不能显示成 -1/-1 让人误读为额度。
+                if (ai.quota != null &&
+                    ai.quota!.remaining >= 0 &&
+                    ai.quota!.limit >= 0) ...[
                   Text(
                     '·  今日剩余 ${ai.quota!.remaining}/${ai.quota!.limit}',
                     style: TextStyle(

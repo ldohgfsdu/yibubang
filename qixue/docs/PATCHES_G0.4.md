@@ -355,3 +355,69 @@ phase{message} → model{id} → delta{text} ×N → [usage{...}] → done{}
 | 失败不回退 | `AiRouterGateway.search` 按选中模型单向分发 |
 | 不重复请求 | 单次 `search` 只发一次 `send`；`cancel` 关闭连接后不再重发 |
 | 不编造统计 | `quota()` 对第三方返回 `remaining=-1`；`usage` 只在服务商返回时记录 |
+
+---
+
+# G0.5-B 数字资产接入（追加登记）
+
+## 新增文件
+
+| 文件 | 行数 | 作用 | 为何不能复用 |
+|---|---|---|---|
+| `lib/services/qixue_evidence_retriever.dart` | ~430 | 证据检索、去重、初筛、授权过滤、prompt 组装 | 内置后端把检索与生成耦合在 `/v1/search`，第三方需要独立的「只检索不生成」链路 |
+
+## 局部扩展
+
+### P-011 · `lib/services/openai_compatible_client.dart` — +58 / -2
+
+| 项 | 内容 |
+|---|---|
+| 改动 | ① 构造函数新增 `retriever` 参数；② `search()` 在构造 messages 前执行检索并注入证据 prompt；③ `model` 事件补 `config_id` / `label`；④ 在正文前发出 `citations` 与 `retrieval` 事件 |
+| 理由 | 检索与生成彻底分离：第三方路径自己检索、自己生成，不调用内置模型 |
+| 回滚 | `retriever` 传 null 即退回纯模型回答（I2 用例覆盖） |
+
+### P-012 · `lib/models/ai_search.dart` — +12 / -0
+
+| 项 | 内容 |
+|---|---|
+| 改动 | `AiTurn` 新增 `modelLabel`（实际生成模型显示名）、`customConfigId`（第三方配置路由 id），含 JSON 读写 |
+| 理由 | 回答头部需要显示真实生成模型，不能显示内置品牌 |
+
+### P-013 · `lib/screens/ai_search_page.dart` — +24 / -3
+
+| 项 | 内容 |
+|---|---|
+| 改动 | ① 头部标签按 `customConfigId` 分流：第三方显示云图标 + 「配置名 · 实际模型」，内置保持「医不帮 AI」+ GeminiMark；② 额度展示增加 `remaining >= 0 && limit >= 0` 判断 |
+| 理由 | F-14 第三方回答挂内置品牌标识；F-15 未知额度显示为 -1/-1 易被误读 |
+
+### P-014 · `lib/screens/textbook_search_page.dart` — +3 / -1
+
+| 项 | 内容 |
+|---|---|
+| 改动 | 额度为负（未知）时回退显示「每日 200 次」 |
+
+## 检索策略
+
+| 环节 | 规则 |
+|---|---|
+| 检索次数 | 初次 1 次 + 最多补充 2 次；证据已够时不做补充（E8） |
+| 去重身份 | `bookId + sourceVersion + pdfPage`（题库用 `questionId`）；不用书名+页码，避免不同版本被错误合并 |
+| 相关性 | 关键词覆盖率**仅作初筛与排序**，不作为最终相关性评分；同义词/缩写/相似疾病由模型在 prompt 内判断 |
+| 选取 | 按需选取，不强行凑满 `maxEvidence` |
+| 授权 | `allowCloudTextbook=false` 时云端教材片段不进入 prompt；题库证据不受限 |
+| 引用 | 每条带编号与来源标注，prompt 明确禁止编造；`edition` 缺失不显示版次 |
+| 异常 | 单源失败隔离（`textbookError` / `questionError`），不连带拖垮另一来源 |
+
+## 合成片段
+
+`QixueEvidenceRetriever.syntheticSamples` 用于在云端教材授权未确认前验证外发链路。
+`options.syntheticOnly=true` 时不触发任何真实检索（I1 / E15 覆盖）。
+
+## 测试
+
+| 文件 | 数量 | 覆盖 |
+|---|---|---|
+| `test/qixue_evidence_retriever_test.dart` | 16 | 覆盖率算法、去重身份、授权过滤、补充上限、单源隔离、prompt 规则、edition 处理、合成模式 |
+| `test/qixue_evidence_integration_test.dart` | 7 | 本机随机端口 SSE 服务验证：证据注入、引用先于正文、引用可定位、统计记录、usage 如实记录、reasoning 标记 |
+
+累计 48 项自动化测试全绿。

@@ -128,6 +128,12 @@ class AiTurn {
   /// 只有服务商真的返回 reasoning_content 时才非空。
   String reasoning;
 
+  /// 实际生成模型的服务商侧 ID（如 deepseek_web/deepseek-chat）
+  String? modelLabel;
+
+  /// 第三方配置的本地路由 id；内置模型为 null
+  String? customConfigId;
+
   /// 本轮是否收到过正式答案（content）。false 表示只有思考过程。
   bool hasAnswer;
 
@@ -140,6 +146,8 @@ class AiTurn {
     this.error,
     this.citations = const [],
     this.model,
+    this.modelLabel,
+    this.customConfigId,
     this.reasoning = '',
     this.hasAnswer = false,
     required this.createdAt,
@@ -151,6 +159,8 @@ class AiTurn {
     status: j['status'] ?? 'interrupted',
     error: j['error'],
     model: j['model'],
+    modelLabel: j['model_label'],
+    customConfigId: j['custom_config_id'],
     reasoning: j['reasoning'] ?? '',
     hasAnswer: j['has_answer'] == true,
     citations: (j['citations'] as List? ?? [])
@@ -165,6 +175,8 @@ class AiTurn {
     'status': status,
     'error': error,
     'model': model,
+    'model_label': modelLabel,
+    'custom_config_id': customConfigId,
     'reasoning': reasoning,
     'has_answer': hasAnswer,
     'citations': citations.map((c) => c.toJson()).toList(),

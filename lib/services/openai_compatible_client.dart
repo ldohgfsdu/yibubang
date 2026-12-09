@@ -18,6 +18,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/ai_search.dart';
 import 'ai_search_client.dart';
+import 'qixue_evidence_retriever.dart';
 
 /// API Key 存储抽象。
 ///
@@ -363,10 +364,14 @@ class AiModelRegistry {
 class OpenAiCompatibleClient implements AiSearchGateway {
   OpenAiCompatibleClient({
     required this.registry,
+    this.retriever,
     http.Client Function()? clientFactory,
   }) : _clientFactory = clientFactory ?? http.Client.new;
 
   final AiModelRegistry registry;
+
+  /// 证据检索器。为 null 时不注入任何证据，模型只凭自身知识回答。
+  final QixueEvidenceRetriever? retriever;
   final http.Client Function() _clientFactory;
 
   http.Client? _active;
@@ -450,7 +455,26 @@ class OpenAiCompatibleClient implements AiSearchGateway {
             48000) {
       messages.removeRange(0, 2);
     }
-    messages.add({'role': 'user', 'content': question});
+    // ---- 证据检索与注入 ----
+    // 检索与生成彻底分离：这里只做检索和组装，不调用任何生成模型。
+    List<QixueEvidence> evidence = const [];
+    QixueRetrievalStats? retrievalStats;
+    final r = retriever;
+    if (r != null) {
+      try {
+        final (ev, st) = await r.retrieve(question);
+        evidence = ev;
+        retrievalStats = st;
+      } catch (_) {
+        // 检索层异常不阻断生成，但必须让模型知道没有依据
+        evidence = const [];
+      }
+    }
+
+    final userContent = evidence.isEmpty
+        ? question
+        : QixueEvidenceRetriever.buildEvidencePrompt(question, evidence);
+    messages.add({'role': 'user', 'content': userContent});
 
     final body = <String, dynamic>{
       'model': model.modelId,
@@ -483,8 +507,27 @@ class OpenAiCompatibleClient implements AiSearchGateway {
         return;
       }
 
-      yield AiStreamEvent('model', {'id': model.modelId});
-      yield const AiStreamEvent('phase', {'message': '正在生成回答'});
+      // id = 实际生成模型（服务商侧 modelId），config_id = 本地路由 id。
+      // 上层既要显示真实模型名，也要知道这是第三方配置。
+      yield AiStreamEvent('model', {
+        'id': model.modelId,
+        'config_id': model.id,
+        'label': model.displayName.isEmpty ? model.modelId : model.displayName,
+      });
+      yield AiStreamEvent('phase', {'message': '正在生成回答'});
+
+      // 引用事件必须先于正文，供上层提前渲染引用组件
+      if (evidence.isNotEmpty) {
+        yield AiStreamEvent('citations', {
+          'items': [
+            for (final c in QixueEvidenceRetriever.toCitations(evidence))
+              c.toJson(),
+          ],
+        });
+      }
+      if (retrievalStats != null) {
+        yield AiStreamEvent('retrieval', retrievalStats.toJson());
+      }
 
       final buffer = StringBuffer();
       var sawDone = false;

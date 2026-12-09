@@ -329,7 +329,10 @@ class AiSearchController extends ChangeNotifier {
             phase = isReasoning ? '模型思考中' : '正在生成回答';
             break;
           case 'model':
+            // 实际生成模型（服务商 modelId），不是本地配置 id
             turn.model = event.data['id'] as String?;
+            turn.modelLabel = event.data['label'] as String?;
+            turn.customConfigId = event.data['config_id'] as String?;
             break;
           case 'usage':
             // 只有服务商真的返回 usage 时才记录；不估算、不编造
