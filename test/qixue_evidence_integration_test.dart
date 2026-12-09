@@ -315,4 +315,60 @@ void main() {
     expect(types, contains('model'));
     expect(types.indexOf('model'), lessThan(types.indexOf('error')));
   });
+
+  test('I10 未选择第三方模型：声明通用第三方标识，不回落内置品牌', () async {
+    final client = OpenAiCompatibleClient(registry: reg, retriever: null);
+    // 不设置 selectedCustomId
+    final events = await client.search('question', const [], 'r1').toList();
+
+    final types = events.map((e) => e.type).toList();
+    expect(types, contains('model'));
+    expect(types.indexOf('model'), lessThan(types.indexOf('error')));
+
+    final model = events.firstWhere((e) => e.type == 'model');
+    expect(model.data['config_id'], 'unknown');
+    expect(model.data['label'], '第三方模型');
+
+    final err = events.firstWhere((e) => e.type == 'error');
+    expect(err.data['message'], contains('未选择第三方模型'));
+  });
+
+  test('I11 配置已删除：带原 config_id 声明来源', () async {
+    final client = OpenAiCompatibleClient(registry: reg, retriever: null)
+      ..selectedCustomId = 'custom-gone';
+    final events = await client.search('question', const [], 'r1').toList();
+
+    final types = events.map((e) => e.type).toList();
+    expect(types.indexOf('model'), lessThan(types.indexOf('error')));
+
+    final model = events.firstWhere((e) => e.type == 'model');
+    expect(model.data['config_id'], 'custom-gone');
+    expect(model.data['label'], '第三方模型');
+  });
+
+  test('I12 Key 缺失：带真实配置名与模型 id', () async {
+    await reg.saveAtomically(
+      CustomAiModel(
+        id: 'custom-nokey',
+        displayName: 'nokey-gw',
+        baseUrl: 'http://127.0.0.1:1/v1',
+        modelId: 'nk-model',
+      ),
+      '',
+    );
+    final client = OpenAiCompatibleClient(registry: reg, retriever: null)
+      ..selectedCustomId = 'custom-nokey';
+    final events = await client.search('question', const [], 'r1').toList();
+
+    final types = events.map((e) => e.type).toList();
+    expect(types.indexOf('model'), lessThan(types.indexOf('error')));
+
+    final model = events.firstWhere((e) => e.type == 'model');
+    expect(model.data['config_id'], 'custom-nokey');
+    expect(model.data['label'], 'nokey-gw');
+    expect(model.data['id'], 'nk-model');
+
+    final err = events.firstWhere((e) => e.type == 'error');
+    expect(err.data['message'], contains('API Key'));
+  });
 }

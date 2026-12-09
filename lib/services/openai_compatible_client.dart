@@ -430,17 +430,35 @@ class OpenAiCompatibleClient implements AiSearchGateway {
   ) async* {
     final cancellation = _cancellation;
     final id = selectedCustomId;
+    // 前置失败也必须先声明「这不是内置模型」：
+    // 否则回答头部会回落成内置品牌「医不帮 AI」，与第三方报错文案自相矛盾。
+    // 能拿到配置就带真实 config_id / 配置名；拿不到用通用标识。
     if (id == null) {
+      yield const AiStreamEvent('model', {
+        'id': '',
+        'config_id': 'unknown',
+        'label': '第三方模型',
+      });
       yield const AiStreamEvent('error', {'message': '未选择第三方模型'});
       return;
     }
     final model = await registry.byId(id);
     if (model == null) {
+      yield AiStreamEvent('model', {
+        'id': '',
+        'config_id': id,
+        'label': '第三方模型',
+      });
       yield const AiStreamEvent('error', {'message': '模型配置已删除，请重新选择'});
       return;
     }
     final key = await registry.readKey(id);
     if (key == null || key.isEmpty) {
+      yield AiStreamEvent('model', {
+        'id': model.modelId,
+        'config_id': model.id,
+        'label': model.displayName.isEmpty ? model.modelId : model.displayName,
+      });
       yield const AiStreamEvent('error', {'message': '该模型未配置 API Key'});
       return;
     }

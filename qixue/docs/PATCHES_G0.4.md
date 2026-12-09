@@ -464,3 +464,31 @@ phase{message} → model{id} → delta{text} ×N → [usage{...}] → done{}
 候选词形态、精确层/滑窗层降级、去重与排序、条数上限、无命中不编造、异常上抛。
 
 G0.5-B 既有 38 项全绿，`flutter analyze` 0 issues。
+
+---
+
+# G0.5-B 失败分支头部回落（r12 修复）
+
+## 缺陷
+
+真机 r11 B5 验收：第三方返回 500 时，回答头部显示「医不帮 AI」+ 内置品牌标识，
+而错误文案是「服务商服务异常（500）」，两者自相矛盾，用户会误判为内置服务故障。
+
+## 根因
+
+`openai_compatible_client.dart` 的 `model` 事件在 `statusCode == 200` 之后才发出，
+HTTP 非 200、超时、连接异常三类失败分支都收不到 `model` 事件，
+上层回落成内置默认标签与品牌标识。
+
+## 修复
+
+`model` 事件前移到发请求之前，覆盖全部失败分支。
+
+- 成功路径事件顺序不变：`model → phase → citations → retrieval → delta → usage → done`
+- 不重试、不回退内置的行为保持不变
+- 未选择模型 / 配置已删除 / 未配置 Key 三类前置失败仍无 model 可声明，保持原样
+
+## 测试
+
+新增 I8（HTTP 500 仍先声明实际模型，`config_id` / `label` / `id` 正确且先于 `error`）、
+I9（连接失败同样先声明）。G0.5 相关 7 个测试文件 57 项全绿。

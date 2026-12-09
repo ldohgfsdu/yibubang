@@ -553,11 +553,17 @@ class _AiSearchPageState extends State<AiSearchPage>
     // 第三方：显示「配置名 · 实际模型」，取不到配置名时只显示模型
     final actual = turn.model ?? '';
     final name = turn.modelLabel;
-    if (name == null || name.isEmpty) return actual;
+    // 前置失败（未选择 / 配置已删除）拿不到真实配置名：显示通用标识，
+    // 不再回落成内置品牌，也不拼出「配置名 · 」这种断尾文案。
+    if (name == null || name.isEmpty) {
+      return actual.isEmpty ? '第三方模型' : actual;
+    }
+    if (actual.isEmpty) return name;
     if (name == actual) return name;
     return '$name · $actual';
   }
 
+  @override
   Widget build(BuildContext context) => MouseShortcutRegion(
     onShortcut: _handleMouseShortcut,
     child: _buildPage(context),
