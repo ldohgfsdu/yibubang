@@ -443,17 +443,17 @@ class QixueEvidenceRetriever {
       collected.addAll(await _searchQuestions(query, stats));
 
       // ---- 补充检索：只在有效证据不足时进行 ----
+      //
+      // 是否补检索只由「证据是否不足」决定（上面的 break 条件），
+      // 不做「已有教材就永不补」的硬限制：首次证据充分时不重复检索、
+      // 不浪费配额；证据不足或主题偏离时仍允许有限补检索（≤ maxSupplements）。
       var round = 0;
       for (final kw in supplementKeywords) {
         if (round >= options.maxSupplements) break;
         if (_effective(collected, query) >= options.maxEvidence) break;
         round++;
         stats.supplementRounds++;
-        // 云端教材已有证据时不再重复检索：每次消耗配额且服务端已按相关性
-        // 排序（真机 r14 实测第 2 问 textbook_requests=2，多耗 1 次配额）。
-        // 补充检索只补本地题库：零配额、零网络。
-        if (options.allowCloudTextbook &&
-            !collected.any((e) => e.kind == 'textbook')) {
+        if (options.allowCloudTextbook) {
           collected.addAll(await _searchTextbook(kw, stats));
         }
         collected.addAll(await _searchQuestions(kw, stats));

@@ -7,6 +7,7 @@
     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
     <uses-permission android:name="android.permission.READ_MEDIA_IMAGES"/> <!-- Android 13+ -->
     <application
+        android:networkSecurityConfig="@xml/ns_config_localhost"
         android:label="医不帮"
         android:name="${applicationName}"
         android:fullBackupContent="@xml/backup_rules"
