@@ -175,12 +175,17 @@ class AiSearchController extends ChangeNotifier {
   Future<void> refreshQuota() async {
     try {
       final value = await gateway.quota();
-      if (!_disposed &&
-          (quota == null ||
-              value.day.compareTo(quota!.day) > 0 ||
-              (value.day == quota!.day &&
-                  value.remaining <= quota!.remaining))) {
-        quota = value;
+      if (!_disposed) {
+        if (value.remaining < 0 || value.limit < 0) {
+          // 第三方额度由服务商掌握，应用侧不编造数字：
+          // 未知就清空，绝不让内置剩余额度残留在第三方会话上。
+          quota = null;
+        } else if (quota == null ||
+            value.day.compareTo(quota!.day) > 0 ||
+            (value.day == quota!.day &&
+                value.remaining <= quota!.remaining)) {
+          quota = value;
+        }
       }
     } catch (_) {
       /* Retry when sending. */

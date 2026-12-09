@@ -429,6 +429,15 @@ class OpenAiCompatibleClient implements AiSearchGateway {
     return AiQuota(remaining: -1, limit: -1, day: '');
   }
 
+  /// 计算消息列表的 UTF-8 字节数（与内置 60000 字节上限同口径）
+  static int _utf8Bytes(List<Map<String, String>> messages) {
+    var total = 0;
+    for (final m in messages) {
+      total += utf8.encode(m['content'] ?? '').length;
+    }
+    return total;
+  }
+
   String _mapHttpError(int code, String body) {
     String detail = '';
     try {
@@ -503,18 +512,27 @@ class OpenAiCompatibleClient implements AiSearchGateway {
     }
     if (_disposed || cancellation != _cancellation) return;
 
+    // 与内置路径读同一套设置，保证两条路径行为一致
+    final prefs = await SharedPreferences.getInstance();
+    final opts = AiSearchOptions.fromPreferences(prefs);
+
     final messages = <Map<String, String>>[];
-    for (final t in history.where((t) => t.status == 'complete')) {
+    // 上下文窗口：按轮数取最近 N 轮（与内置 contextWindowTurns 同口径）
+    final complete = history.where((t) => t.status == 'complete').toList();
+    final windowed = complete.length > opts.contextWindowTurns
+        ? complete.sublist(complete.length - opts.contextWindowTurns)
+        : complete;
+    for (final t in windowed) {
       if (t.question.trim().isEmpty || t.answer.trim().isEmpty) continue;
       messages.add({'role': 'user', 'content': t.question});
       messages.add({'role': 'assistant', 'content': t.answer});
     }
-    // 与内置路径一致的上下文裁剪：按字符预算截断最早轮次
-    while (messages.length > 2 &&
-        messages.fold<int>(0, (s, m) => s + (m['content']?.length ?? 0)) >
-            48000) {
+    // 再按 UTF-8 字节预算裁剪最早轮次（内置按 60000 字节整包上限，
+    // 第三方证据 prompt 更长，这里给历史留 48000 字节）
+    while (messages.length > 2 && _utf8Bytes(messages) > 48000) {
       messages.removeRange(0, 2);
     }
+
     // ---- 证据检索与注入 ----
     // 检索与生成彻底分离：这里只做检索和组装，不调用任何生成模型。
     List<QixueEvidence> evidence = const [];
@@ -522,7 +540,12 @@ class OpenAiCompatibleClient implements AiSearchGateway {
     final r = await _turnRetriever();
     if (r != null) {
       try {
-        final (ev, st) = await r.retrieve(question);
+        // 问题改写开启时用子句做补充检索（最多 maxSupplements 次）
+        final supplements = opts.rephrase
+            ? QixueEvidenceRetriever.supplementKeywordsFor(question)
+            : const <String>[];
+        final (ev, st) =
+            await r.retrieve(question, supplementKeywords: supplements);
         evidence = ev;
         retrievalStats = st;
       } catch (_) {
@@ -541,8 +564,8 @@ class OpenAiCompatibleClient implements AiSearchGateway {
     final body = <String, dynamic>{
       'model': model.modelId,
       'messages': messages,
-      'stream': true,
-      'stream_options': {'include_usage': true},
+      'stream': opts.streaming,
+      if (opts.streaming) 'stream_options': {'include_usage': true},
     };
     if (model.temperature != null) body['temperature'] = model.temperature;
 
@@ -594,6 +617,58 @@ class OpenAiCompatibleClient implements AiSearchGateway {
       }
       if (retrievalStats != null) {
         yield AiStreamEvent('retrieval', retrievalStats.toJson());
+      }
+
+      // ---- 非流式：一次性返回完整回答 ----
+      if (!opts.streaming) {
+        final raw = await response.stream.bytesToString();
+        Map<String, dynamic> json;
+        try {
+          json = Map<String, dynamic>.from(jsonDecode(raw) as Map);
+        } catch (_) {
+          yield const AiStreamEvent('error', {'message': '服务商返回格式无法解析'});
+          return;
+        }
+        if (json['error'] is Map) {
+          final msg =
+              (json['error'] as Map)['message'] as String? ?? '服务商返回错误';
+          yield AiStreamEvent('error', {'message': msg});
+          return;
+        }
+        final choices = json['choices'];
+        var content = '';
+        if (choices is List && choices.isNotEmpty) {
+          final message = (choices.first as Map)['message'];
+          if (message is Map) {
+            final text = message['content'];
+            if (text is String) content = text;
+            final reasoning = message['reasoning_content'];
+            if (reasoning is String && reasoning.isNotEmpty) {
+              yield AiStreamEvent('delta', {
+                'text': reasoning,
+                'kind': 'reasoning',
+              });
+            }
+          }
+        }
+        if (content.isEmpty) {
+          yield const AiStreamEvent('error', {'message': '服务商未返回任何内容'});
+          return;
+        }
+        yield AiStreamEvent('delta', {'text': content});
+        final usage = json['usage'];
+        if (usage is Map) {
+          yield AiStreamEvent('usage', {
+            'prompt_tokens': usage['prompt_tokens'],
+            'completion_tokens': usage['completion_tokens'],
+            'total_tokens': usage['total_tokens'],
+            'source': 'provider',
+          });
+        }
+        // 最终回答协议：发权威全文，与内置 answer 帧对齐
+        yield AiStreamEvent('answer', {'text': content});
+        yield const AiStreamEvent('done', {});
+        return;
       }
 
       final buffer = StringBuffer();
@@ -659,6 +734,11 @@ class OpenAiCompatibleClient implements AiSearchGateway {
       if (!sawDone && !sawContent) {
         yield const AiStreamEvent('error', {'message': '连接中断，未收到任何内容'});
         return;
+      }
+      // 最终回答协议：发权威全文，与内置 answer 帧对齐。
+      // 只有正式答案进 answer；推理内容不进，避免把思考过程当结论落库。
+      if (buffer.isNotEmpty) {
+        yield AiStreamEvent('answer', {'text': buffer.toString()});
       }
       yield const AiStreamEvent('done', {});
     } on TimeoutException {
@@ -843,15 +923,37 @@ class AiRouterGateway implements AiSearchGateway, AiModelGateway {
     String question,
     List<AiTurn> history,
     String requestId,
-  ) {
+  ) async* {
+    // 每轮按 prefs 重新对齐选中模型：设置页改完立即生效，
+    // 不需要全局单例，也不需要页面间手动通知（设置页与聊天页各持一个
+    // router 实例时，选中态仍保持一致）。
+    await _syncSelectionFromPrefs();
     if (_isThirdParty) {
       if (thirdParty is OpenAiCompatibleClient) {
         (thirdParty as OpenAiCompatibleClient).selectedCustomId = _selected;
       }
       // 选中第三方即完全替换生成路径：不再调用内置，不回退
-      return thirdParty.search(question, history, requestId);
+      yield* thirdParty.search(question, history, requestId);
+      return;
     }
-    return builtin.search(question, history, requestId);
+    yield* builtin.search(question, history, requestId);
+  }
+
+  /// 把 prefs 里的选中模型同步到本实例（幂等，无变化时不做任何事）。
+  Future<void> _syncSelectionFromPrefs() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final saved = prefs.getString('ai_answer_model');
+      if (saved == null || saved.isEmpty || saved == _selected) return;
+      _selected = saved;
+      if (thirdParty is OpenAiCompatibleClient) {
+        (thirdParty as OpenAiCompatibleClient).selectedCustomId =
+            saved.startsWith('custom-') ? saved : null;
+      }
+      if (!_isThirdParty) await _syncBuiltinSelection(saved);
+    } catch (_) {
+      // 读 prefs 失败不影响本轮：沿用当前选中态
+    }
   }
 
   @override

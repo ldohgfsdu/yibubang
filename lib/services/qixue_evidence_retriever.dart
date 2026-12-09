@@ -292,6 +292,18 @@ class QixueEvidenceRetriever {
     return ids.take(maxQuestionEvidence).map((id) => rows[id]!).toList();
   }
 
+  /// 补充检索关键词（对应内置「问题改写」设置）。
+  ///
+  /// 内置由服务端用查询改写模型生成；第三方路径不额外调用生成模型，
+  /// 避免多一次请求与 Token 消耗，改用标点子句作为补充检索词。
+  /// 只在问题改写开启时使用，最多 [max] 个。
+  static List<String> supplementKeywordsFor(String query, {int max = 2}) {
+    final q = query.trim();
+    if (q.isEmpty) return const [];
+    // preciseQuestionTerms 首项是整句（初次检索已用），其余为子句
+    return preciseQuestionTerms(q).skip(1).take(max).toList();
+  }
+
   /// 精确层候选词：整句 + 按标点切分的子句（长度 ≥ 2，长子句优先）。
   static List<String> preciseQuestionTerms(String keyword) {
     final q = keyword.trim();
