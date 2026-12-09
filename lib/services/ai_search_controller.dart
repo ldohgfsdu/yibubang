@@ -6,6 +6,7 @@ import '../models/ai_search.dart';
 import 'ai_search_client.dart';
 import 'openai_compatible_client.dart';
 import 'qixue_evidence_retriever.dart';
+import '../repositories/question_search_repository.dart';
 import 'textbook_client.dart';
 
 class AiSearchController extends ChangeNotifier {
@@ -110,8 +111,15 @@ class AiSearchController extends ChangeNotifier {
       // 只用本地题库证据与合成片段。
       gateway = gateway ??
           AiRouterGateway(
+            // 题库回调必须在此显式传入：router 只在 retriever 为 null 时
+            // 才补默认回调，传入非 null 的 retriever 会导致题库检索永远为空。
             retriever: QixueEvidenceRetriever(
               textbook: TextbookClient(),
+              questionSearch: (kw) async =>
+                  QixueEvidenceRetriever.searchQuestionBank(
+                QuestionSearchRepository(),
+                kw,
+              ),
               options: const QixueRetrievalOptions(
                 allowCloudTextbook: false,
               ),

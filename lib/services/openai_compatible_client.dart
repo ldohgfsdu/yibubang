@@ -647,26 +647,37 @@ class AiRouterGateway implements AiSearchGateway, AiModelGateway {
     QixueEvidenceRetriever? retriever,
   })  : _registry = registry ?? AiModelRegistry.instance,
         builtin = builtin ?? AiSearchClient(),
-        thirdParty = thirdParty ??
+        _tp = thirdParty ??
             OpenAiCompatibleClient(
               registry: registry ?? AiModelRegistry.instance,
-              retriever: retriever ??
-                  QixueEvidenceRetriever(
-                    textbook: TextbookClient(),
-                    options: const QixueRetrievalOptions(
-                      allowCloudTextbook: false,
-                    ),
-                  ),
+              retriever: retriever,
             ) {
-    // 未显式传入 retriever 时接上默认检索器。
     // 题库检索复用 QuestionSearchRepository，不自行实现 SQL。
-    if (retriever == null && thirdParty is OpenAiCompatibleClient) {
-      thirdParty.retriever = QixueEvidenceRetriever(
-        textbook: TextbookClient(),
-        questionSearch: (kw) async =>
-            QixueEvidenceRetriever.searchQuestionBank(_questionRepo, kw),
-        options: const QixueRetrievalOptions(allowCloudTextbook: false),
-      );
+    // 两条路径都要接上：
+    //   a) 未传 retriever → 建默认检索器
+    //   b) 传了 retriever 但没带 questionSearch → 补上（r9 真机缺陷）
+    final tp = _tpClient;
+    if (tp != null) {
+      // 构造期内不能直接引用实例方法（this 尚未就绪），
+      // 用闭包延迟到实际调用时再绑定 repo。
+      Future<List<Map<String, String>>> searchQuestions(String kw) =>
+          QixueEvidenceRetriever.searchQuestionBank(_questionRepo, kw);
+      final incoming = retriever;
+      if (incoming == null) {
+        tp.retriever = QixueEvidenceRetriever(
+          textbook: TextbookClient(),
+          questionSearch: searchQuestions,
+          options: const QixueRetrievalOptions(allowCloudTextbook: false),
+        );
+      } else if (incoming.questionSearch == null) {
+        // 传入的检索器缺题库回调：保留 textbook/options，只补检索能力。
+        // r9 真机无题库证据的根因就在这里被漏掉。
+        tp.retriever = QixueEvidenceRetriever(
+          textbook: incoming.textbook,
+          questionSearch: searchQuestions,
+          options: incoming.options,
+        );
+      }
     }
   }
 
@@ -678,8 +689,12 @@ class AiRouterGateway implements AiSearchGateway, AiModelGateway {
   /// 内置后端（医不帮自有回答服务）
   final AiSearchGateway builtin;
 
-  /// 第三方生成路径（OpenAI 兼容）
-  final AiSearchGateway thirdParty;
+  /// 第三方生成路径（OpenAI 兼容）。
+  /// 声明为接口以便测试注入替身；构造期补全用 _tpClient 强类型访问。
+  final AiSearchGateway _tp;
+  AiSearchGateway get thirdParty => _tp;
+  OpenAiCompatibleClient? get _tpClient =>
+      _tp is OpenAiCompatibleClient ? _tp : null;
 
   String _selected = 'stable';
 
