@@ -372,6 +372,9 @@ Future<void> clearAllRecords() async {
     await txn.delete('QuestionTestTime');
     await txn.delete('YkbSyncQueue');
     await txn.delete('Activities');
+    // 教学记录属于做题记录的一部分：清空但不触碰 Core 权威数据
+    await txn.delete('TeachingRecall');
+    await txn.delete('TeachingEvents');
     await txn.rawUpdate(
       'UPDATE IdentitySubject SET correct = 0, incorrect = 0, selected = 0',
     );

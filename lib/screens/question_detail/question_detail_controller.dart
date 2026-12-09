@@ -592,8 +592,18 @@ class QuestionDetailController extends ChangeNotifier
   /// 本会话内已由奇学 Core 提交成功的题目（用于答案暴露门禁）
   final Set<String> _qixueCommitted = {};
 
+  /// 本会话内每次提交的事件 ID 与原始选择（供 AI 讲解按事件取权威判分）
+  final Map<String, String> _qixueEventIds = {};
+  final Map<String, String> _qixueRawResponses = {};
+
   /// 该题是否已在本会话内完成奇学提交
   bool isQixueCommitted(String itemId) => _qixueCommitted.contains(itemId);
+
+  /// 该题最近一次提交的权威事件 ID（无则空串）
+  String qixueEventIdFor(String itemId) => _qixueEventIds[itemId] ?? '';
+
+  /// 该题最近一次提交的原始选择（索引串）
+  String qixueRawResponseFor(String itemId) => _qixueRawResponses[itemId] ?? '';
 
   /// 奇学模式下是否应隐藏答案与解析
   /// - 非奇学模式：始终 false（保持原行为）
@@ -668,6 +678,8 @@ class QuestionDetailController extends ChangeNotifier
       rollback: () {},
     );
     _qixueCommitted.add(question.id);
+    _qixueEventIds[question.id] = outcome.eventId ?? '';
+    _qixueRawResponses[question.id] = rawResponse;
     userQuestions[index].status = userQuestion.status;
     onStateChanged?.call();
   }

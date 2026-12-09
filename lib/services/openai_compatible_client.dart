@@ -416,6 +416,9 @@ class OpenAiCompatibleClient implements AiSearchGateway {
         snippetChars: base.options.snippetChars,
         allowCloudTextbook: share,
         syntheticOnly: false,
+        // 检索后证据处理优化：核心教材优先、跨学科按需补充、
+        // 证据充分即停止（不强制填满预算）。检索本身不变。
+        enableRerank: true,
       ));
     } catch (_) {
       // 读设置失败不影响本轮：退回检索器自身配置

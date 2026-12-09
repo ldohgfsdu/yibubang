@@ -446,6 +446,32 @@ class RecordSyncService {
           }
         }
 
+        // 8) 合并教学记录（TeachingEvents / TeachingRecall）
+        //    本地优先：同 id 已存在则保留本地记录，不覆盖。
+        for (final table in const ['TeachingEvents', 'TeachingRecall']) {
+          if (!await _hasTable(sourceDb, table) || !await _hasTable(txn, table)) {
+            continue;
+          }
+          final srcRows = await sourceDb.query(table);
+          if (srcRows.isEmpty) continue;
+          final localColumns = (await txn.rawQuery('PRAGMA table_info($table)'))
+              .map((r) => r['name'] as String)
+              .toSet();
+          for (final row in srcRows) {
+            final cleaned = <String, Object?>{};
+            for (final entry in row.entries) {
+              if (localColumns.contains(entry.key)) cleaned[entry.key] = entry.value;
+            }
+            if (cleaned['id'] == null) continue;
+            batch.insert(
+              table,
+              cleaned,
+              conflictAlgorithm: ConflictAlgorithm.ignore,
+            );
+            merged++;
+          }
+        }
+
         await batch.commit(noResult: true);
       });
 

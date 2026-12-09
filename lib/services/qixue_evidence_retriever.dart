@@ -18,6 +18,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/ai_search.dart';
 import '../repositories/question_search_repository.dart';
+import 'qixue_evidence_reranker.dart';
 import 'textbook_client.dart';
 
 /// 一条证据：来源可追溯，可点击定位。
@@ -109,6 +110,13 @@ class QixueRetrievalStats {
   int afterFilter = 0;
   int contextChars = 0;
   int elapsedMs = 0;
+
+  /// 本轮是否启用了检索后重排序
+  bool rerankApplied = false;
+
+  /// 充分性判据摘要（启用重排序时写入，精简不含正文）
+  Map<String, dynamic>? sufficiency;
+
   String? error;
 
   /// 教材检索失败原因（单独记录，不影响题库证据）
@@ -126,6 +134,8 @@ class QixueRetrievalStats {
         'after_filter': afterFilter,
         'context_chars': contextChars,
         'elapsed_ms': elapsedMs,
+        if (rerankApplied) 'rerank_applied': true,
+        if (sufficiency != null) 'sufficiency': sufficiency,
         if (error != null) 'error': error,
         if (textbookError != null) 'textbook_error': textbookError,
         if (questionError != null) 'question_error': questionError,
@@ -143,6 +153,7 @@ class QixueRetrievalOptions {
     this.snippetChars = 900,
     this.allowCloudTextbook = true,
     this.syntheticOnly = false,
+    this.enableRerank = false,
   });
 
   /// 最多补充检索次数（不含初次）
@@ -172,6 +183,12 @@ class QixueRetrievalOptions {
 
   /// 为 true 时只使用合成片段（外发链路验证用）
   final bool syntheticOnly;
+
+  /// 检索后是否启用证据重排序与充分性选取。
+  ///
+  /// 默认关闭以保持既有契约；生产装配（第三方 AI 搜索与教学路径）显式开启。
+  /// 开启后：核心教材优先、跨学科按需补充、证据充分即停止、不强制填满。
+  final bool enableRerank;
 }
 
 class QixueEvidenceRetriever {
@@ -416,6 +433,7 @@ class QixueEvidenceRetriever {
   Future<(List<QixueEvidence>, QixueRetrievalStats)> retrieve(
     String query, {
     List<String> supplementKeywords = const [],
+    RerankContext? rerankContext,
   }) async {
     final stats = QixueRetrievalStats();
     final sw = Stopwatch()..start();
@@ -490,20 +508,9 @@ class QixueEvidenceRetriever {
 
       // 按需选取，不凑满：只取通过初筛的证据，并按来源分别限流，
       // 对齐内置 textbook_count / result_count 的预算口径。
-      final picked = <QixueEvidence>[];
-      var textbookPicked = 0;
-      var questionPicked = 0;
-      for (final e in scored) {
-        if (picked.length >= options.maxEvidence) break;
-        if (e.kind == 'textbook') {
-          if (textbookPicked >= options.maxTextbookEvidence) continue;
-          textbookPicked++;
-        } else {
-          if (questionPicked >= options.maxQuestionEvidence) continue;
-          questionPicked++;
-        }
-        picked.add(e);
-      }
+      final picked = options.enableRerank
+          ? _rerankPick(scored, query, rerankContext, stats)
+          : _legacyPick(scored);
       stats.afterFilter = picked.length;
       // 脱敏调试日志：只记数量与 ID，不记证据正文
       QixueRetrievalDebug.log(
@@ -524,6 +531,57 @@ class QixueEvidenceRetriever {
       // 检索失败返回空证据，交给上层明确告知模型「无依据」，不静默编造
       return (const <QixueEvidence>[], stats);
     }
+  }
+
+  /// 既有选取口径：保持服务端顺序 + 按来源限流（enableRerank=false 时使用）
+  List<QixueEvidence> _legacyPick(List<QixueEvidence> scored) {
+    final picked = <QixueEvidence>[];
+    var textbookPicked = 0;
+    var questionPicked = 0;
+    for (final e in scored) {
+      if (picked.length >= options.maxEvidence) break;
+      if (e.kind == 'textbook') {
+        if (textbookPicked >= options.maxTextbookEvidence) continue;
+        textbookPicked++;
+      } else {
+        if (questionPicked >= options.maxQuestionEvidence) continue;
+        questionPicked++;
+      }
+      picked.add(e);
+    }
+    return picked;
+  }
+
+  /// 重排序选取：核心教材优先、跨学科按需补充、证据充分即停止
+  List<QixueEvidence> _rerankPick(
+    List<QixueEvidence> scored,
+    String query,
+    RerankContext? context,
+    QixueRetrievalStats stats,
+  ) {
+    final ctx = context ??
+        RerankContext(
+          query: query,
+          intent: QixueEvidenceReranker.inferIntent(query),
+        );
+    final reranked = QixueEvidenceReranker.rerank(scored, ctx);
+    final suff = QixueEvidenceReranker.judge(reranked, ctx);
+    final selected = QixueEvidenceReranker.select(
+      reranked,
+      maxTextbook: options.maxTextbookEvidence,
+      maxQuestion: options.maxQuestionEvidence,
+      maxTotal: options.maxEvidence,
+      context: ctx,
+    );
+    stats.rerankApplied = true;
+    stats.sufficiency = {
+      'sufficient': suff.sufficient,
+      'qualified': suff.qualifiedCount,
+      'core_textbook': suff.coreTextbookCount,
+      'key_term_coverage':
+          double.parse(suff.keyTermCoverage.toStringAsFixed(3)),
+    };
+    return selected.map((s) => s.evidence).toList(growable: false);
   }
 
   QixueEvidence _withRelevance(QixueEvidence e, double rel) => QixueEvidence(

@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 
 import '../../models/question.dart';
+import '../../widgets/qixue_answer_footer.dart';
+import '../../widgets/qixue_teaching_sheet.dart';
 import '../../widgets/reading_layout.dart';
 import 'question_detail_controller.dart';
 import 'question_explain_view.dart';
@@ -30,6 +32,9 @@ class QuestionPageItem extends StatefulWidget {
 }
 
 class _QuestionPageItemState extends State<QuestionPageItem> {
+  /// 固定底部操作区 → 作答面板的提交请求（写入自信度即提交一次）
+  final ValueNotifier<String?> _submitRequest = ValueNotifier<String?>(null);
+
   @override
   void initState() {
     super.initState();
@@ -48,7 +53,26 @@ class _QuestionPageItemState extends State<QuestionPageItem> {
   @override
   void dispose() {
     widget.controller.removeListener(_onControllerChanged);
+    _submitRequest.dispose();
     super.dispose();
+  }
+
+  /// 奇学模式下的选择题：答题操作区固定在底部
+  bool get _isQixueChoice =>
+      widget.controller.qixueModeActive &&
+      (widget.question.type == '1' || widget.question.type == '2');
+
+  Future<void> _openTeaching() async {
+    final eventId = widget.controller.qixueEventIdFor(widget.question.id);
+    if (eventId.isEmpty) return;
+    await QixueTeachingSheet.show(
+      context,
+      question: widget.question,
+      learnerId: widget.controller.qixueLearnerId,
+      itemVersion: widget.controller.qixueItemVersion,
+      eventId: eventId,
+      rawResponse: widget.controller.qixueRawResponseFor(widget.question.id),
+    );
   }
 
   void _onControllerChanged() {
@@ -63,6 +87,22 @@ class _QuestionPageItemState extends State<QuestionPageItem> {
 
   @override
   Widget build(BuildContext context) {
+    final body = _buildBody(context);
+    if (!_isQixueChoice) return body;
+    return Column(
+      children: [
+        Expanded(child: body),
+        QixueAnswerFooter(
+          question: widget.question,
+          controller: widget.controller,
+          submitRequest: _submitRequest,
+          onRequestTeaching: _openTeaching,
+        ),
+      ],
+    );
+  }
+
+  Widget _buildBody(BuildContext context) {
     final mode = widget.controller.mode;
     final uq = widget.controller.userQuestions[widget.index];
     final q = widget.controller.questions[widget.index];
@@ -255,6 +295,8 @@ class _QuestionPageItemState extends State<QuestionPageItem> {
                   index: widget.index,
                   controller: widget.controller,
                   onStateChanged: _onStateChanged,
+                  submitRequest: _isQixueChoice ? _submitRequest : null,
+                  showInlineSubmit: !_isQixueChoice,
                 ),
               ],
             ),

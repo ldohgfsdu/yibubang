@@ -26,6 +26,8 @@ class QixueAnswerPanel extends StatefulWidget {
     required this.onCommitted,
     this.taskId = 'practice',
     this.enabled = true,
+    this.showInlineSubmit = true,
+    this.submitRequest,
   });
 
   final Question question;
@@ -40,11 +42,26 @@ class QixueAnswerPanel extends StatefulWidget {
 
   final bool enabled;
 
+  /// 是否在面板内渲染提交区。
+  /// false 时由外部固定底部操作区通过 [submitRequest] 触发提交。
+  final bool showInlineSubmit;
+
+  /// 外部提交请求：写入自信度即触发一次提交（写 null 不触发）。
+  final ValueNotifier<String?>? submitRequest;
+
   @override
   State<QixueAnswerPanel> createState() => _QixueAnswerPanelState();
 }
 
 class _QixueAnswerPanelState extends State<QixueAnswerPanel> {
+  /// 自信度按钮：等权重、无默认选中，点击即提交
+  static const List<(String, String)> _confidenceButtons = [
+    (Confidence.certain, '确定'),
+    (Confidence.uncertain, '模糊'),
+    (Confidence.guess, '蒙的'),
+    (Confidence.unknown, '不确定'),
+  ];
+
   /// 当前选择（多选为 Set，单选为单值集合）
   final Set<String> _selected = {};
   bool _busy = false;
@@ -60,6 +77,23 @@ class _QixueAnswerPanelState extends State<QixueAnswerPanel> {
   void initState() {
     super.initState();
     _probeCore();
+    widget.submitRequest?.addListener(_onExternalSubmit);
+  }
+
+  @override
+  void dispose() {
+    widget.submitRequest?.removeListener(_onExternalSubmit);
+    super.dispose();
+  }
+
+  /// 外部固定底部操作区触发提交：消费一次请求后清空
+  void _onExternalSubmit() {
+    final notifier = widget.submitRequest;
+    if (notifier == null) return;
+    final conf = notifier.value;
+    if (conf == null) return;
+    notifier.value = null;
+    _submit(conf);
   }
 
   /// 进面板先探一次 Core。失败就整块禁用，不静默降级为上游判分。
@@ -274,38 +308,24 @@ class _QixueAnswerPanelState extends State<QixueAnswerPanel> {
 
         const SizedBox(height: 8),
 
-        // ---- 提交区 ----
-        if (!_committed)
+        // ---- 提交区（内联模式；外部固定底部操作区时由 footer 触发）----
+        if (!_committed && widget.showInlineSubmit)
           Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 16),
-            child: Wrap(
-              spacing: 8,
-              runSpacing: 8,
+            padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+            child: Row(
               children: [
-                FilledButton(
-                  onPressed: (_busy || _coreBlocked)
-                      ? null
-                      : () => _submit(Confidence.certain),
-                  child: const Text('确定'),
-                ),
-                OutlinedButton(
-                  onPressed: (_busy || _coreBlocked)
-                      ? null
-                      : () => _submit(Confidence.uncertain),
-                  child: const Text('模糊'),
-                ),
-                OutlinedButton(
-                  onPressed: (_busy || _coreBlocked)
-                      ? null
-                      : () => _submit(Confidence.guess),
-                  child: const Text('蒙的'),
-                ),
-                TextButton(
-                  onPressed: (_busy || _coreBlocked)
-                      ? null
-                      : () => _submit(Confidence.unknown),
-                  child: const Text('直接提交'),
-                ),
+                for (final entry in _confidenceButtons)
+                  Expanded(
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 4),
+                      child: OutlinedButton(
+                        onPressed: (_busy || _coreBlocked)
+                            ? null
+                            : () => _submit(entry.$1),
+                        child: Text(entry.$2),
+                      ),
+                    ),
+                  ),
                 if (_busy)
                   const Padding(
                     padding: EdgeInsets.only(left: 8),

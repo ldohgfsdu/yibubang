@@ -1,5 +1,6 @@
 import 'user_database_replacement.dart';
 import 'ai_search_store.dart';
+import 'qixue_teaching_store.dart';
 import 'review_events.dart';
 import 'question_projection.dart';
 export 'user_database_coordinator.dart' show UserDatabaseVersion;
@@ -276,7 +277,7 @@ class UserDBHelper {
   factory UserDBHelper() => _instance;
   UserDBHelper._internal();
 
-  static const schemaVersion = 26;
+  static const schemaVersion = 27;
   static Database? _database;
 
   Future<Database> get database =>
@@ -350,6 +351,7 @@ class UserDBHelper {
         }
         await NoteSyncStore.install(db);
         await CloudOutbox.install(db);
+        await QixueTeachingStore.install(db);
         await _repairCoreIndexes(db);
       },
     );
@@ -619,6 +621,9 @@ class UserDBHelper {
             'ALTER TABLE YkbBankSyncState ADD COLUMN manifest_cursor_identity TEXT',
           );
         }
+      }
+      if (oldVersion < 27 && newVersion >= 27) {
+        await QixueTeachingStore.install(txn);
       }
       await _createMigrationStateTable(txn);
     });
@@ -1060,6 +1065,7 @@ class UserDBHelper {
 
   Future<void> _onCreate(Database db, int version) async {
     await AiSearchStore.install(db);
+    await QixueTeachingStore.install(db);
     debugPrint("初始化用户数据库...");
     await db.execute('''
     CREATE TABLE IF NOT EXISTS IdentitySubject (

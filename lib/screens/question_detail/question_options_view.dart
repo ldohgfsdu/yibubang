@@ -18,6 +18,12 @@ class QuestionOptionsView extends StatefulWidget {
   final QuestionDetailController controller;
   final VoidCallback onStateChanged;
 
+  /// 外部固定底部操作区的提交请求（写入自信度即提交）
+  final ValueNotifier<String?>? submitRequest;
+
+  /// 是否在面板内渲染提交区；false 时由外部底部操作区触发
+  final bool showInlineSubmit;
+
   const QuestionOptionsView({
     super.key,
     required this.question,
@@ -25,6 +31,8 @@ class QuestionOptionsView extends StatefulWidget {
     required this.index,
     required this.controller,
     required this.onStateChanged,
+    this.submitRequest,
+    this.showInlineSubmit = true,
   });
 
   @override
@@ -84,6 +92,8 @@ class _QuestionOptionsViewState extends State<QuestionOptionsView> {
         learnerId: widget.controller.qixueLearnerId,
         itemVersion: widget.controller.qixueItemVersion,
         taskId: widget.controller.qixueTaskIdFor(widget.question.id),
+        showInlineSubmit: widget.showInlineSubmit,
+        submitRequest: widget.submitRequest,
         onCommitted: (outcome, rawResponse) {
           // 只有已持久化的权威结果才会走到这里；把结果与原始选择交给 controller，
           // 由它写派生镜像，不重复判分。
