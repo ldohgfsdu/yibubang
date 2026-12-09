@@ -499,6 +499,18 @@ class OpenAiCompatibleClient implements AiSearchGateway {
             })
             ..body = jsonEncode(body);
 
+      // id = 实际生成模型（服务商侧 modelId），config_id = 本地路由 id。
+      // 上层既要显示真实模型名，也要知道这是第三方配置。
+      //
+      // 必须在发请求之前声明：HTTP 非 200、超时、连接异常这些失败分支
+      // 原本收不到 model 事件，回答头部会回落成内置品牌「医不帮 AI」，
+      // 与「服务商服务异常」的报错文案自相矛盾（真机 r11 B5 验收发现）。
+      yield AiStreamEvent('model', {
+        'id': model.modelId,
+        'config_id': model.id,
+        'label': model.displayName.isEmpty ? model.modelId : model.displayName,
+      });
+
       final response =
           await client.send(request).timeout(const Duration(seconds: 30));
       if (response.statusCode != 200) {
@@ -510,13 +522,6 @@ class OpenAiCompatibleClient implements AiSearchGateway {
         return;
       }
 
-      // id = 实际生成模型（服务商侧 modelId），config_id = 本地路由 id。
-      // 上层既要显示真实模型名，也要知道这是第三方配置。
-      yield AiStreamEvent('model', {
-        'id': model.modelId,
-        'config_id': model.id,
-        'label': model.displayName.isEmpty ? model.modelId : model.displayName,
-      });
       yield AiStreamEvent('phase', {'message': '正在生成回答'});
 
       // 引用事件必须先于正文，供上层提前渲染引用组件

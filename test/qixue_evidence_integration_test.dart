@@ -248,4 +248,71 @@ void main() {
       isFalse,
     );
   });
+
+  /// 返回指定状态码的失败服务
+  Future<_Srv> serveFail(int status) async {
+    final captured = <String>[];
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    server.listen((HttpRequest req) async {
+      captured.add(await utf8.decoder.bind(req).join());
+      req.response.statusCode = status;
+      req.response.headers.contentType = ContentType.json;
+      req.response.write(jsonEncode({
+        'error': {'message': 'mock forced failure'},
+      }));
+      await req.response.close();
+    });
+    await reg.saveAtomically(
+      CustomAiModel(
+        id: 'custom-1',
+        displayName: 'test-gw',
+        baseUrl: 'http://127.0.0.1:${server.port}/v1',
+        modelId: 'test-model',
+      ),
+      'sk-test',
+    );
+    return _Srv(server, captured);
+  }
+
+  test('I8 第三方 HTTP 500：仍先声明实际模型，头部不回落内置品牌', () async {
+    final srv = await serveFail(500);
+    final events =
+        await clientWith(null).search('question', const [], 'r1').toList();
+    await srv.close();
+
+    final types = events.map((e) => e.type).toList();
+    expect(types, contains('model'), reason: '失败分支也必须声明实际模型');
+    expect(types.indexOf('model'), lessThan(types.indexOf('error')));
+
+    final model = events.firstWhere((e) => e.type == 'model');
+    expect(model.data['config_id'], 'custom-1');
+    expect(model.data['label'], 'test-gw');
+    expect(model.data['id'], 'test-model');
+
+    final err = events.firstWhere((e) => e.type == 'error');
+    expect(err.data['status'], 500);
+    expect(events.any((e) => e.type == 'delta'), isFalse,
+        reason: '失败不得产生任何正文');
+  });
+
+  test('I9 连接失败：同样先声明实际模型', () async {
+    final probe = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    final port = probe.port;
+    await probe.close(force: true);
+    await reg.saveAtomically(
+      CustomAiModel(
+        id: 'custom-1',
+        displayName: 'test-gw',
+        baseUrl: 'http://127.0.0.1:$port/v1',
+        modelId: 'test-model',
+      ),
+      'sk-test',
+    );
+
+    final events =
+        await clientWith(null).search('question', const [], 'r1').toList();
+    final types = events.map((e) => e.type).toList();
+    expect(types, contains('model'));
+    expect(types.indexOf('model'), lessThan(types.indexOf('error')));
+  });
 }

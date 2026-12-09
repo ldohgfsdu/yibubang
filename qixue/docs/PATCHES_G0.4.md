@@ -421,3 +421,46 @@ phase{message} → model{id} → delta{text} ×N → [usage{...}] → done{}
 | `test/qixue_evidence_integration_test.dart` | 7 | 本机随机端口 SSE 服务验证：证据注入、引用先于正文、引用可定位、统计记录、usage 如实记录、reasoning 标记 |
 
 累计 48 项自动化测试全绿。
+
+---
+
+# G0.5-B 检索词降级（r11 修复）
+
+## 缺陷
+
+真机 r10（`c622ce2`）实测：`question_queries=1` 但 `raw_hits=0`、`context_chars=0`，
+证据未进入 prompt，第三方模型只能裸答。
+
+## 根因
+
+上游 `QuestionSearchRepository.loadPage` 是 `LIKE '%term%'` 整串包含匹配，
+而 `searchQuestionBank` 把**整个自然语言问句**原样作为 term 传入：
+
+| 问句 | LIKE 模式 | 结果 |
+|---|---|---|
+| `磷脂` | `%磷脂%` | 命中 SYN001 |
+| `细胞膜流动镶嵌模型中，磷脂双分子层的作用是什么？` | `%细胞膜流动镶嵌模型中，磷脂双分子层的作用是什么？%` | 0 命中 |
+
+相关性初筛 `keywordCoverage` 已用 2 字滑窗，检索侧却仍传整句，**两侧口径不一致**。
+
+## 修复
+
+只改 G0.5-B 自有文件 `lib/services/qixue_evidence_retriever.dart`，不动上游 repository。
+
+| 层 | 候选词 | 触发条件 |
+|---|---|---|
+| 精确层 | 整句 + 标点子句（长度 ≥ 2，长子句优先） | 总是执行 |
+| 滑窗层 | 3 字滑窗（术语粒度）优先 + 2 字滑窗兜底 | 仅精确层 0 命中 |
+
+- 按 `questionId` 去重，按命中候选词次数降序，取前 5（`maxQuestionEvidence`）
+- 滑窗层覆盖全句，不按位置截断（避免句尾术语被吃掉），硬上限 `maxQuestionTerms=48`
+- 滑窗层够数即停，控制 `LIKE` 全表扫描次数
+- 短关键词场景行为不变：仍是一次精确检索，不额外扫描
+- 检索与生成仍彻底分离；无命中时如实返回空证据，不编造
+
+## 测试
+
+新增 `test/qixue_evidence_questionbank_terms_test.dart`，Q1–Q9 共 9 项：
+候选词形态、精确层/滑窗层降级、去重与排序、条数上限、无命中不编造、异常上抛。
+
+G0.5-B 既有 38 项全绿，`flutter analyze` 0 issues。
