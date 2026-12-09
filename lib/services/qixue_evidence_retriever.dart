@@ -9,9 +9,11 @@
 //   3 云端教材内容外发授权未确认前，默认不外发；用合成片段验证链路
 //   4 检索次数有上限：初次 1 次 + 最多补充 2 次
 //   5 引用元数据原样保留，edition 缺失就不显示，不编造
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 
 import '../models/ai_search.dart';
@@ -184,10 +186,16 @@ class QixueEvidenceRetriever {
         }
       }
       return out;
-    } catch (_) {
+    } catch (e) {
+      // 不静默吞异常：记录到统计，供调试定位断点
+      _lastQuestionError = e.toString();
       return const [];
     }
   }
+
+  /// 最近一次题库检索异常（调试用）
+  static String? _lastQuestionError;
+  static String? get lastQuestionError => _lastQuestionError;
 
   final TextbookGateway textbook;
 
@@ -411,6 +419,12 @@ class QixueEvidenceRetriever {
         ));
       }
       stats.rawHits += out.length;
+      // 回调内部异常（searchQuestionBank 内部 catch 的）上浮到统计，
+      // 否则断点无法定位。
+      if (out.isEmpty && lastQuestionError != null) {
+        stats.questionError = lastQuestionError;
+        _lastQuestionError = null;
+      }
       return out;
     } catch (e) {
       stats.questionError = e.toString();
@@ -470,11 +484,35 @@ class QixueEvidenceRetriever {
 /// 只输出数量、耗时与证据身份，不输出证据正文、用户问题原文或 API Key。
 /// 走 debugPrint，release 下不展示在 UI，仅用于定位链路断点。
 class QixueRetrievalDebug {
+  static const String prefsKey = 'qixue_retrieval_debug';
+
+  /// 写入最近一次检索统计（脱敏），供详情入口与排查读取。
+  /// release 下 debugPrint 会被 tree-shake，因此同时落 prefs。
+  static Future<void> persist(
+    QixueRetrievalStats stats,
+    List<String> evidenceIds,
+  ) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(
+        prefsKey,
+        jsonEncode({
+          ...stats.toJson(),
+          'ids': evidenceIds,
+          'at_ms': DateTime.now().millisecondsSinceEpoch,
+        }),
+      );
+    } catch (_) {
+      // 调试信息写入失败不影响主流程
+    }
+  }
+
   static void log({
     required String query,
     required QixueRetrievalStats stats,
     required List<String> evidenceIds,
   }) {
+    unawaited(persist(stats, evidenceIds));
     final parts = <String>[
       'q_len=${query.length}',
       'tb_req=${stats.textbookRequests}',
