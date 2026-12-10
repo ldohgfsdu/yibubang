@@ -38,6 +38,8 @@ class _DailyPlanPageState extends State<DailyPlanPage> with WidgetsBindingObserv
 
   bool _loading = true;
   DailyReviewSummary? _summary;
+  /// WP4：奇学模式下用于展示覆盖率/口径/预算/题库目标的概览（到期数仍取 qixue.db）
+  DailyReviewSummary? _wp4Summary;
 
   /// 奇学模式（G0.4）：到期数量必须来自 qixue.db，与复习队列同源
   bool _qixueMode = false;
@@ -45,6 +47,8 @@ class _DailyPlanPageState extends State<DailyPlanPage> with WidgetsBindingObserv
   int _qixueTotalTasks = 0;
   Map<String, int> _forecast = {};
   String _lastLoadedDay = '';
+  /// WP4-5 复习负载预测窗口：7 / 14 / 30 天
+  int _forecastDays = 7;
 
   @override
   void initState() {
@@ -89,12 +93,19 @@ class _DailyPlanPageState extends State<DailyPlanPage> with WidgetsBindingObserv
           final repo = QixueTaskRepository(flow.store);
           final due = await repo.dueTasks('local');
           final all = await repo.tasksOf('local');
-          final forecast = await repo.dueForecast('local', days: 7);
+          final forecast = await repo.dueForecast('local', days: 30);
+          // WP4：额外读一份概览用于展示完成/待办、覆盖率、口径、预算与目标；
+          // 到期数仍以 qixue.db 为准，不让两个任务源混用。
+          DailyReviewSummary? wp4;
+          try {
+            wp4 = await _service.getTodaySummary();
+          } catch (_) {}
           if (mounted) {
             setState(() {
               _qixueDueCount = due.length;
               _qixueTotalTasks = all.length;
               _summary = null; // 不复用旧引擎摘要，避免两个任务源
+              _wp4Summary = wp4;
               _forecast = forecast;
               _loading = false;
             });
@@ -115,7 +126,7 @@ class _DailyPlanPageState extends State<DailyPlanPage> with WidgetsBindingObserv
       }
 
       final summary = await _service.getTodaySummary();
-      final forecast = await _repo.getDueForecast(days: 7);
+      final forecast = await _repo.getDueForecast(days: 30);
       if (mounted) {
         setState(() {
           _summary = summary;
@@ -174,6 +185,89 @@ class _DailyPlanPageState extends State<DailyPlanPage> with WidgetsBindingObserv
                   color: scheme.onSurfaceVariant,
                 ),
               ),
+              // WP4-6/7 今日完成/待办、逾期、当前题库与学习目标
+              if (_wp4Summary != null) ...[
+                const SizedBox(height: 10),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  children: [
+                    _buildInlineStat(
+                      '今日已完成',
+                      '${_wp4Summary!.completedNewToday + _wp4Summary!.completedReviewToday}',
+                      scheme.primary,
+                    ),
+                    _buildInlineStat(
+                      '今日待完成',
+                      '${_wp4Summary!.remainingNewCount + _wp4Summary!.remainingDueCount}',
+                      scheme.tertiary,
+                    ),
+                    _buildInlineStat(
+                      '逾期复习',
+                      '${_wp4Summary!.overdueCount}',
+                      _wp4Summary!.overdueCount > 0
+                          ? scheme.error
+                          : scheme.onSurfaceVariant,
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  '当前题库：${_wp4Summary!.currentBankLabel.isEmpty ? '默认' : _wp4Summary!.currentBankLabel}',
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: scheme.onSurfaceVariant,
+                  ),
+                ),
+                Text(
+                  '学习目标：${_wp4Summary!.learningGoalLabel.isEmpty ? '未设置' : _wp4Summary!.learningGoalLabel}',
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: scheme.onSurfaceVariant,
+                  ),
+                ),
+                Builder(builder: (_) {
+                  final alloc = _wp4Summary!.budgetAllocation;
+                  final b = _wp4Summary!.timeBudget;
+                  return Text(
+                    alloc == null
+                        ? '时间预算 新${b.newMinutes}/复${b.reviewMinutes}/综${b.comprehensiveMinutes} 分钟'
+                        : '时间预算(调整后) 新${alloc.newUnits}/复${alloc.reviewUnits}/综${alloc.comprehensiveUnits} 分钟'
+                            '${alloc.releasedReviewToNew ? ' · 复习预算已释放给新题' : ''}'
+                            '${alloc.backlogBoosted ? ' · 积压提升复习优先级' : ''}',
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: scheme.onSurfaceVariant,
+                    ),
+                  );
+                }),
+                // WP4-9/10/11 覆盖率与独立口径
+                if (_wp4Summary!.coverage != null)
+                  Text(
+                    '题库覆盖 ${(_wp4Summary!.coverage!.coverageRate * 100).toStringAsFixed(0)}%'
+                    ' · 合格 ${_wp4Summary!.coverage!.qualified}'
+                    ' · 存疑 ${_wp4Summary!.coverage!.doubtful}',
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: scheme.onSurfaceVariant,
+                    ),
+                  ),
+                if (_wp4Summary!.accuracy != null)
+                  Text(
+                    '首做正确率 ${(_wp4Summary!.accuracy!.firstAttemptAccuracy * 100).toStringAsFixed(0)}%'
+                    ' · 复测 ${(_wp4Summary!.accuracy!.retestAccuracy * 100).toStringAsFixed(0)}%'
+                    ' · 蒙对 ${_wp4Summary!.accuracy!.guessCount}'
+                    ' · 模糊 ${_wp4Summary!.accuracy!.uncertainCount}'
+                    ' · 高自信错 ${_wp4Summary!.accuracy!.highConfidenceErrorCount}',
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: scheme.onSurfaceVariant,
+                    ),
+                  ),
+              ],
+              Align(
+                alignment: Alignment.centerLeft,
+                child: TextButton.icon(
+                  onPressed: _adjustTimeBudget,
+                  icon: const Icon(Icons.tune_rounded, size: 16),
+                  label: const Text('调整预算'),
+                ),
+              ),
               const SizedBox(height: 12),
               SizedBox(
                 width: double.infinity,
@@ -204,6 +298,54 @@ class _DailyPlanPageState extends State<DailyPlanPage> with WidgetsBindingObserv
     if (updated != null) {
       _loadData();
     }
+  }
+
+  /// WP4：调整每日时间预算。仅改主预算，复测/综合沿用 policy 默认 35/20。
+  Future<void> _adjustTimeBudget() async {
+    final current = await _service.loadTimeBudget();
+    if (!mounted) return;
+    var selected = current.newMinutes;
+    final minutes = await showDialog<int>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('调整每日时间预算'),
+        content: StatefulBuilder(
+          builder: (context, update) => Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text('每日新题分钟数（复测 35 / 综合 20 保持默认）'),
+              const SizedBox(height: 10),
+              Wrap(
+                spacing: 8,
+                children: [15, 30, 45, 60, 90]
+                    .map(
+                      (m) => ChoiceChip(
+                        label: Text('$m 分钟'),
+                        selected: selected == m,
+                        onSelected: (_) => update(() => selected = m),
+                      ),
+                    )
+                    .toList(),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(context).pop(selected),
+            child: const Text('保存'),
+          ),
+        ],
+      ),
+    );
+    if (minutes == null) return;
+    await _service.saveTimeBudget(current.copyWith(newMinutes: minutes));
+    if (mounted) await _loadData();
   }
 
   @override
@@ -428,6 +570,22 @@ class _DailyPlanPageState extends State<DailyPlanPage> with WidgetsBindingObserv
     );
   }
 
+  /// WP4：紧凑的行内统计标签（复用现有配色，不新增大组件）
+  Widget _buildInlineStat(String label, String value, Color color) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.08),
+        borderRadius: BorderRadius.circular(AppShapes.medium),
+        border: Border.all(color: color.withValues(alpha: 0.2)),
+      ),
+      child: Text(
+        '$label $value',
+        style: TextStyle(fontSize: 12, color: color),
+      ),
+    );
+  }
+
   Widget _buildStatPill(
     String label,
     String value,
@@ -550,7 +708,7 @@ class _DailyPlanPageState extends State<DailyPlanPage> with WidgetsBindingObserv
                 Icon(Icons.calendar_today_rounded, size: 16, color: scheme.primary),
                 const SizedBox(width: 8),
                 Text(
-                  '未来 7 天到期预测',
+                  '未来 $_forecastDays 天到期预测',
                   style: theme.textTheme.titleSmall?.copyWith(
                     fontWeight: FontWeight.bold,
                     color: scheme.onSurface,
@@ -558,10 +716,31 @@ class _DailyPlanPageState extends State<DailyPlanPage> with WidgetsBindingObserv
                 ),
               ],
             ),
-            const SizedBox(height: 14),
+            const SizedBox(height: 10),
+            // WP4-5 7/14/30 天窗口切换
             Row(
+              children: [7, 14, 30].map((days) {
+                final selected = days == _forecastDays;
+                return Padding(
+                  padding: const EdgeInsets.only(right: 8),
+                  child: ChoiceChip(
+                    label: Text('$days 天'),
+                    selected: selected,
+                    onSelected: (_) {
+                      if (days != _forecastDays) {
+                        setState(() => _forecastDays = days);
+                      }
+                    },
+                  ),
+                );
+              }).toList(),
+            ),
+            const SizedBox(height: 14),
+            SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(
               mainAxisAlignment: MainAxisAlignment.spaceAround,
-              children: List.generate(7, (i) {
+              children: List.generate(_forecastDays, (i) {
                 final day = now.add(Duration(days: i));
                 final dayKey = '${day.year.toString().padLeft(4, '0')}-'
                     '${day.month.toString().padLeft(2, '0')}-'
@@ -609,6 +788,7 @@ class _DailyPlanPageState extends State<DailyPlanPage> with WidgetsBindingObserv
                   ],
                 );
               }),
+              ),
             ),
           ],
         ),

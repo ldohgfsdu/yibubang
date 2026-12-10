@@ -4,6 +4,8 @@ import 'package:flutter/material.dart';
 import '../common/platform_adaptive.dart';
 import '../models/answer_statistics.dart';
 import '../services/cloud_sync_service.dart';
+import '../services/daily_plan_policy.dart' as policy;
+import '../services/daily_review_service.dart';
 import 'answered_records_page.dart';
 
 /// 做题统计页
@@ -25,6 +27,7 @@ class _StatisticsPageState extends State<StatisticsPage> {
   _Period _chartPeriod = _Period.today;
 
   late Future<_AllStats> _future;
+  final DailyReviewService _qixueService = DailyReviewService();
 
   @override
   void initState() {
@@ -89,6 +92,11 @@ class _StatisticsPageState extends State<StatisticsPage> {
     final weekChart = await _loadChart(_Period.week, now);
     final monthChart = await _loadChart(_Period.month, now);
 
+    // WP4 奇学口径：仅在有真实 TeachingEvents 数据时展示拆分，不虚构。
+    policy.AccuracyBreakdown? qixueAccuracy;
+    try {
+      qixueAccuracy = await _qixueService.getQixueAccuracyBreakdown();
+    } catch (_) {}
     return _AllStats(
       today: todayStats,
       week: weekStats,
@@ -99,6 +107,7 @@ class _StatisticsPageState extends State<StatisticsPage> {
         _Period.week: weekChart,
         _Period.month: monthChart
       },
+      qixueAccuracy: qixueAccuracy,
     );
   }
 
@@ -201,6 +210,18 @@ class _StatisticsPageState extends State<StatisticsPage> {
                       child: _buildAccuracyPieChart(_currentStats(data)),
                     ),
                   ),
+                  footer: data.qixueAccuracy == null
+                      ? null
+                      : Text(
+                          '奇学口径 · 首做正确率 '
+                          '${(data.qixueAccuracy!.firstAttemptAccuracy * 100).toStringAsFixed(0)}%'
+                          ' · 原题复测正确率 '
+                          '${(data.qixueAccuracy!.retestAccuracy * 100).toStringAsFixed(0)}%',
+                          style: TextStyle(
+                            fontSize: 11,
+                            color: Theme.of(context).colorScheme.onSurfaceVariant,
+                          ),
+                        ),
                 ),
                 const SizedBox(height: 16),
                 _ChartCard(
@@ -1461,8 +1482,9 @@ class _DayDetailMetricTile extends StatelessWidget {
 class _ChartCard extends StatelessWidget {
   final String title;
   final Widget chart;
+  final Widget? footer;
 
-  const _ChartCard({required this.title, required this.chart});
+  const _ChartCard({required this.title, required this.chart, this.footer});
 
   @override
   Widget build(BuildContext context) {
@@ -1486,6 +1508,10 @@ class _ChartCard extends StatelessWidget {
           ),
           const SizedBox(height: 8),
           Expanded(child: chart),
+          if (footer != null) ...[
+            const SizedBox(height: 4),
+            footer!,
+          ],
         ],
       ),
     );
@@ -1501,6 +1527,7 @@ class _AllStats {
   final PeriodStats month;
   final Map<String, int> heatByDay;
   final Map<_Period, _ChartData> charts;
+  final policy.AccuracyBreakdown? qixueAccuracy;
 
   const _AllStats({
     required this.today,
@@ -1508,6 +1535,7 @@ class _AllStats {
     required this.month,
     required this.heatByDay,
     required this.charts,
+    this.qixueAccuracy,
   });
 
   int maxDayCount() =>

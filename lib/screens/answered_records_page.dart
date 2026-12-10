@@ -4,6 +4,7 @@ import '../common/adaptive_route.dart';
 import '../models/answer_statistics.dart';
 import '../models/chapter.dart';
 import '../models/question.dart';
+import '../services/qixue_csv_export.dart';
 import 'question_detail_page.dart';
 
 /// 刷题记录详情列表页
@@ -47,6 +48,27 @@ class _AnsweredRecordsPageState extends State<AnsweredRecordsPage> {
       _load();
     });
     await _future;
+  }
+
+  /// 学习汇总 + 作答明细两张 CSV，落在应用外部存储/文档目录。
+  Future<void> _exportCsv() async {
+    try {
+      final bundle = await QixueCsvExport.build(
+        startMs: widget.startMs,
+        endMs: widget.endMs,
+        bankId: widget.bankId,
+      );
+      await QixueCsvExport.save(bundle);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('已导出学习汇总与作答明细 CSV')),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('CSV 导出失败：$e')),
+      );
+    }
   }
 
   void _openQuestionDetail(List<AnsweredRecordItem> items, int index) {
@@ -108,6 +130,13 @@ class _AnsweredRecordsPageState extends State<AnsweredRecordsPage> {
     return Scaffold(
       appBar: AppBar(
         title: Text(widget.title),
+        actions: [
+          IconButton(
+            icon: const Icon(Icons.file_download_outlined),
+            tooltip: '导出学习数据 CSV',
+            onPressed: _exportCsv,
+          ),
+        ],
       ),
       body: FutureBuilder<List<AnsweredRecordItem>>(
         future: _future,

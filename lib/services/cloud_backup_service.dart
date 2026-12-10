@@ -10,6 +10,7 @@ import 'package:sqflite/sqflite.dart';
 
 import '../db/database_helper.dart';
 import '../db/cloud_outbox.dart';
+import '../db/qixue_backup.dart';
 import '../models/cloud_backup.dart';
 import 'cloud_sync_service.dart';
 import 'sync_cancellation.dart';
@@ -149,10 +150,19 @@ class CloudBackupService extends ChangeNotifier {
 
       final rawBytes = await dbFile.readAsBytes();
       await SyncCancellation.checkpoint();
-      final rawSha256 = sha256.convert(rawBytes).toString();
+
+      // 2b. WP3：把奇学权威库作为独立 zip entry 一并纳入 R2 冷备。
+      //     老设备没有 qixue.db 时仍按"仅 user_data.sqlite"的容器内结构上传；
+      //     老快照恢复走裸 SQLite 分支，保持双向兼容。
+      final qixueSnapshot = await QixueBackup.capture();
+      final archiveBytes = QixueBackup.buildFullArchive(
+        userSqliteBytes: rawBytes,
+        qixue: qixueSnapshot,
+      );
+      final rawSha256 = sha256.convert(archiveBytes).toString();
 
       // 3. GZip 压缩
-      final compressedBytes = GZipEncoder().encode(rawBytes);
+      final compressedBytes = GZipEncoder().encode(archiveBytes);
       if (compressedBytes == null) {
         throw StateError('数据库压缩失败');
       }
@@ -176,7 +186,7 @@ class CloudBackupService extends ChangeNotifier {
             'Content-Type': 'application/gzip',
             'X-Backup-Checksum': rawSha256,
             'X-Backup-Timestamp': now.toString(),
-            'X-Backup-Size': rawBytes.length.toString(),
+            'X-Backup-Size': archiveBytes.length.toString(),
             'X-Max-Retained': maxRetained.toString(),
           })
           ..bodyBytes = compressedBytes;
@@ -313,6 +323,12 @@ class CloudBackupService extends ChangeNotifier {
         }
       }
 
+      // 兼容：老快照为裸 user_data.sqlite；新快照为含 qixue.db 的 zip 容器。
+      final split = await QixueBackup.splitFullArchive(
+        Uint8List.fromList(decompressedBytes),
+      );
+      final previousQixue = await QixueBackup.capture();
+
       // 关闭数据库并替换
       await UserDBHelper().close();
 
@@ -326,7 +342,7 @@ class CloudBackupService extends ChangeNotifier {
       }
 
       try {
-        await targetFile.writeAsBytes(decompressedBytes, flush: true);
+        await targetFile.writeAsBytes(split.userBytes, flush: true);
         // 清理旧的 wal 和 shm 文件
         final walFile = File('$targetPath-wal');
         final shmFile = File('$targetPath-shm');
@@ -336,13 +352,21 @@ class CloudBackupService extends ChangeNotifier {
         // 重新开启数据库并保证结构健康
         final newDb = await UserDBHelper().database;
         await CloudOutbox.install(newDb);
+        if (split.qixue != null) {
+          await QixueBackup.replaceLocal(split.qixue!);
+        }
         debugPrint('[CloudBackupService] 整库恢复成功: $filename');
         return true;
       } catch (err) {
-        // 回滚
+        // 回滚：用户库与奇学库同时回到备份前状态。
         final bakFile = File(backupPath);
         if (await bakFile.exists()) {
           await bakFile.copy(targetPath);
+        }
+        if (split.qixue != null && previousQixue != null) {
+          try {
+            await QixueBackup.replaceLocal(previousQixue);
+          } catch (_) {}
         }
         rethrow;
       }

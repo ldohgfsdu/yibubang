@@ -11,6 +11,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:sqflite/sqflite.dart';
 
 import 'database_helper.dart';
+import 'qixue_backup.dart';
 
 /// 做题记录本地手动同步服务。
 ///
@@ -56,6 +57,12 @@ class RecordSyncService {
 
     final archive = Archive();
     archive.addFile(ArchiveFile(_sqliteFileName, bytes.length, bytes));
+    // WP3：奇学权威库以独立 zip entry 随同一归档保全。旧设备没有 qixue.db
+    // 时 capture() 返回 null，归档格式与旧版完全一致。
+    final qixueSnapshot = await QixueBackup.capture();
+    if (qixueSnapshot != null) {
+      QixueBackup.addToArchive(archive, qixueSnapshot);
+    }
     final encoded = ZipEncoder().encode(archive);
     if (encoded == null) {
       debugPrint('[record-sync] zip 编码失败');
@@ -99,11 +106,15 @@ class RecordSyncService {
     Uint8List zipBytes,
   ) => UserDatabaseCoordinator.instance.run(() async {
     final sqliteBytes = _extractSqlite(zipBytes);
+    // 旧档案没有 qixue entry → null → 只恢复 user_data.sqlite。
+    final qixueSnapshot = await QixueBackup.fromArchiveBytes(zipBytes);
     final dbPath = p.join(await getDatabasesPath(), _sqliteFileName);
 
     final staged = File('$dbPath.importing');
     final helper = UserDBHelper();
+    QixueBackupSnapshot? previousQixue;
     try {
+      if (qixueSnapshot != null) previousQixue = await QixueBackup.capture();
       await staged.writeAsBytes(sqliteBytes, flush: true);
       await helper.prepareImportedDatabase(staged.path);
       // 排空并落盘后才开始文件替换。全程持有共享维护锁。
@@ -134,9 +145,19 @@ class RecordSyncService {
       await beforeReplacementOpenForTesting?.call();
       await helper.activateImportedDatabase(dbPath);
       await journal.delete();
+      if (qixueSnapshot != null) {
+        await QixueBackup.replaceLocal(qixueSnapshot);
+      }
     } catch (_) {
       await helper.close();
       await recoverUserDatabaseReplacement(dbPath);
+      if (qixueSnapshot != null && previousQixue != null) {
+        try {
+          await QixueBackup.replaceLocal(previousQixue);
+        } catch (_) {
+          // 用户库回滚优先；奇学库回滚失败由日志与后续自检暴露。
+        }
+      }
       rethrow;
     } finally {
       for (final suffix in ['', '-wal', '-shm', '-journal']) {
@@ -150,6 +171,8 @@ class RecordSyncService {
   /// 导入做题记录（合并）。返回合并涉及的题目与个人数据总数量。
   static Future<int> importMerge(Uint8List zipBytes) async {
     final sqliteBytes = _extractSqlite(zipBytes);
+    // 旧档案无 qixue entry 时跳过；新档案合并权威事件与派生调度。
+    final qixueSnapshot = await QixueBackup.fromArchiveBytes(zipBytes);
     final tmpDir = await getTemporaryDirectory();
     final tmpPath = p.join(tmpDir.path, 'import_${generateSimpleId()}.sqlite');
     await File(tmpPath).writeAsBytes(sqliteBytes, flush: true);
@@ -474,6 +497,12 @@ class RecordSyncService {
 
         await batch.commit(noResult: true);
       });
+
+      if (qixueSnapshot != null) {
+        final qixueReport = await QixueBackup.mergeLocal(qixueSnapshot);
+        merged += qixueReport.changedCount;
+        debugPrint('[record-sync] 奇学库合并：${jsonEncode(qixueReport.toJson())}');
+      }
 
       debugPrint('[record-sync] 合并完成：共合并/更新 $merged 项记录、流水 ${srcActivities.length}');
       return merged;

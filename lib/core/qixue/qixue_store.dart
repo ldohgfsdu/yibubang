@@ -123,6 +123,15 @@ class QixueStore {
     return _instance!;
   }
 
+  /// 归档"替换"恢复前关闭单例连接；之后再次 [open] 会重新读取磁盘上的新库。
+  static Future<void> closeAndReset() async {
+    final existing = _instance;
+    _instance = null;
+    if (existing != null && existing.db.isOpen) {
+      await existing.db.close();
+    }
+  }
+
   /// 按 event_id 查已提交记录（event_id 全局唯一，无需 scope）
   Future<Map<String, Object?>?> findAttempt(String eventId) async {
     final rows = await db.query('qx_attempt',

@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 与 r20 构建期临时注入一致：仅允许 localhost cleartext 供本地 AI 后端调试；
+     公网流量仍强制 TLS。恢复 r20 构建脚本 [restore] 时遗漏的资源文件。 -->
+<network-security-config>
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="true">localhost</domain>
+        <domain includeSubdomains="true">127.0.0.1</domain>
+        <domain includeSubdomains="true">10.0.2.2</domain>
+    </domain-config>
+</network-security-config>

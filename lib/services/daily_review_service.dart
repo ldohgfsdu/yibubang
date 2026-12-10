@@ -3,6 +3,7 @@ import '../db/user_database_coordinator.dart';
 import '../db/data_transfer.dart';
 import '../models/answer_statistics.dart';
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
 import 'package:flutter/foundation.dart';
@@ -18,6 +19,7 @@ import '../models/question.dart';
 import '../models/spaced_review_item.dart';
 import '../repositories/question_bank_repository.dart';
 import '../repositories/spaced_review_repository.dart';
+import 'daily_plan_policy.dart' as policy;
 import 'spaced_repetition_engine.dart';
 import 'ykb_sync_service.dart';
 
@@ -787,6 +789,140 @@ class DailyReviewService {
     );
   }
 
+  /// 只读获取奇学口径正确率拆分（首做 / 原题复测），与 _loadTodaySummary 同源。
+  /// 不写库、不创建复习计划；数据源缺失时返回 null，避免统计页虚构数据。
+  Future<policy.AccuracyBreakdown?> getQixueAccuracyBreakdown({
+    DatabaseExecutor? executor,
+  }) => _computeAccuracy(executor: executor);
+
+  // ---------------------------------------------------------------
+  // WP4 每日任务与统计补齐：预算存储 / 逾期 / 覆盖率 / 口径统计
+  // ---------------------------------------------------------------
+
+  static const String timeBudgetPrefKey = 'wp4_daily_time_budget';
+
+  /// 读取用户可调时间预算（默认 45/35/20）。
+  Future<policy.DailyTimeBudget> loadTimeBudget() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(timeBudgetPrefKey);
+      if (raw == null || raw.isEmpty) return const policy.DailyTimeBudget();
+      final decoded = jsonDecode(raw);
+      if (decoded is Map) return policy.DailyTimeBudget.fromMap(decoded);
+    } catch (_) {}
+    return const policy.DailyTimeBudget();
+  }
+
+  /// 写入用户可调时间预算。
+  Future<void> saveTimeBudget(policy.DailyTimeBudget budget) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(timeBudgetPrefKey, jsonEncode(budget.toMap()));
+  }
+
+  /// 逾期未完成复习数（到期时间早于今日零点）。
+  Future<int> _countOverdueItems({
+    required ReviewPlan plan,
+    required DateTime now,
+    DatabaseExecutor? executor,
+  }) async {
+    final todayStart =
+        DateTime(now.year, now.month, now.day).millisecondsSinceEpoch;
+    var count = 0;
+    // 复用 getDueItems 的分页，按 dueAtMs 过滤出逾期项。
+    SpacedReviewItem? itemCursor;
+    while (true) {
+      final page = await _spacedRepo.getDueItems(
+        planId: plan.id,
+        limit: 500,
+        now: now,
+        executor: executor,
+        after: itemCursor,
+      );
+      if (page.isEmpty) break;
+      itemCursor = page.last;
+      for (final it in page) {
+        if (it.dueDate > 0 && it.dueDate < todayStart) count++;
+      }
+      if (page.length < 500) break;
+    }
+    return count;
+  }
+
+  /// 题库覆盖率：首学/合格题 + 存疑题单列。
+  Future<policy.CoverageStats?> _computeCoverage({
+    required ReviewPlan plan,
+    DatabaseExecutor? executor,
+  }) async {
+    try {
+      final db = executor ?? await _userDbHelper.database;
+      final rows = await db.rawQuery(
+        "SELECT COUNT(*) AS total, "
+        "SUM(CASE WHEN COALESCE(status,0) IN (1,2) THEN 1 ELSE 0 END) AS studied, "
+        "SUM(CASE WHEN COALESCE(status,0)=1 THEN 1 ELSE 0 END) AS qualified "
+        "FROM Question",
+      );
+      if (rows.isEmpty) return null;
+      final total = (rows.first['total'] as num?)?.toInt() ?? 0;
+      final studied = (rows.first['studied'] as num?)?.toInt() ?? 0;
+      final qualified = (rows.first['qualified'] as num?)?.toInt() ?? 0;
+      var doubtful = 0;
+      for (final bank in (await _scopeBanks(plan)).values) {
+        try {
+          final dRows = await bank.rawQuery(
+            "SELECT COUNT(*) AS c FROM Question "
+            "WHERE COALESCE(filter_type,'')='doubtful'",
+          );
+          doubtful += (dRows.first['c'] as num?)?.toInt() ?? 0;
+        } catch (_) {}
+      }
+      return policy.computeCoverage(
+        total: total,
+        firstStudied: studied,
+        qualified: qualified,
+        doubtful: doubtful,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// 首做 vs 复测独立口径 + 蒙对/模糊/高自信错误。
+  /// 数据源为教学记录表 TeachingEvents（含 Core 判分 correct / confidence /
+  /// is_review / reason），表缺失时返回 null 而不虚构。
+  Future<policy.AccuracyBreakdown?> _computeAccuracy({
+    DatabaseExecutor? executor,
+  }) async {
+    try {
+      final db = executor ?? await _userDbHelper.database;
+      final hasTable = (await db.rawQuery(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='TeachingEvents'",
+      )).isNotEmpty;
+      if (!hasTable) return null;
+      final rows = await db.rawQuery(
+        'SELECT correct, confidence, is_review, high_confidence_error '
+        'FROM TeachingEvents WHERE correct IS NOT NULL',
+      );
+      final records = <policy.AttemptRecord>[];
+      for (final r in rows) {
+        final isReview = (r['is_review'] as num?)?.toInt() == 1;
+        final correct = (r['correct'] as num?)?.toInt() == 1;
+        final confidence = (r['confidence'] as String?) ?? 'unknown';
+        records.add(policy.AttemptRecord(
+          taskId: isReview
+              ? '${policy.PracticeTaskKind.reviewPrefix}aggregated'
+              : policy.PracticeTaskKind.practice,
+          counted: !isReview,
+          correct: correct,
+          confidence: confidence,
+        ));
+      }
+      if (records.isEmpty) return null;
+      return policy.computeAccuracyBreakdown(records);
+    } catch (_) {
+      return null;
+    }
+  }
+
   Future<DailyReviewSummary> _loadTodaySummary({
     ReviewPlan? customPlan,
     DateTime? now,
@@ -842,6 +978,37 @@ class DailyReviewService {
 
     final streak = await _calculateStreakDays(userDb, currentTime);
 
+    // WP4 补齐：逾期数、可调预算、当前题库/目标、覆盖率、口径统计。
+    // 全部用 try/catch 包裹，任何一项失败不影响既有概览指标。
+    int overdue = 0;
+    try {
+      overdue = await _countOverdueItems(
+        plan: plan,
+        now: currentTime,
+        executor: userDb,
+      );
+    } catch (_) {}
+    final budget = await loadTimeBudget();
+    policy.CoverageStats? coverage;
+    try {
+      coverage = await _computeCoverage(plan: plan, executor: userDb);
+    } catch (_) {}
+    policy.AccuracyBreakdown? accuracy;
+    try {
+      accuracy = await _computeAccuracy(executor: userDb);
+    } catch (_) {}
+    final allocation = policy.reallocateBudget(
+      budget,
+      dueCount: remainingDue,
+      backlogCount: overdue,
+    );
+    final bankLabel = plan.bankId?.isNotEmpty == true
+        ? plan.bankId!
+        : '默认题库';
+    final goalLabel = plan.coveredSubjects.isEmpty
+        ? plan.name
+        : '${plan.name} · ${plan.coveredSubjects.length} 门课程';
+
     return DailyReviewSummary(
       planId: plan.id,
       planName: plan.name,
@@ -860,6 +1027,13 @@ class DailyReviewService {
       poolFlashcardCount: poolFlashcard,
       poolLearningCount: poolLearning,
       poolMasteredCount: poolMastered,
+      overdueCount: overdue,
+      timeBudget: budget,
+      budgetAllocation: allocation,
+      currentBankLabel: bankLabel,
+      learningGoalLabel: goalLabel,
+      coverage: coverage,
+      accuracy: accuracy,
     );
   }
 
@@ -1372,10 +1546,10 @@ class DailyReviewService {
 
     if (candidateIds.isEmpty) return [];
 
-    // 6. 过滤掉已斩题目与已在记忆曲线中（state != 0）的题目
-    // 先随机打乱候选池，分批（每批 100 项）检测，凑满 count 个可用新题即可停止，
-    // 杜绝万级候选池全量 IN 语句超出 SQLite 999 变量上限
-    final candidateList = candidateIds.toList()..shuffle();
+    // WP4-1 去掉纯 shuffle：保留各来源插入顺序，题库新题沿用在
+    // _queryBankNewQuestionIds 里按 high_frequency/year/试卷位置排好的证据序。
+    // WP4-12 存疑题在下方实体校验处统一剔除。
+    final candidateList = candidateIds.toList();
     final selectedIds = <String>[];
     const chunkSize = 100;
 
@@ -1414,9 +1588,14 @@ class DailyReviewService {
       );
       final cards = await _spacedRepo.getFlashcardsByIds(chunk, userDb);
       for (final id in chunk) {
+        final entity = entities[id];
+        // WP4-12 存疑题隔离：不进新题任务池（题库保留供直接阅读）。
+        if (entity != null && policy.isDoubtfulFilter(entity.filterType)) {
+          continue;
+        }
         if (!inReviewSet.contains(id) &&
             !cutIds.contains(id) &&
-            (entities.containsKey(id) || cards.containsKey(id))) {
+            (entity != null || cards.containsKey(id))) {
           selectedIds.add(id);
           if (selectedIds.length >= count) break;
         }
@@ -1727,9 +1906,30 @@ class DailyReviewService {
         final cursor = cursorRows.isEmpty
             ? ''
             : cursorRows.single['last_id'] as String;
+        // WP4-1 高频优先：按题库真实依据排序。检测列存在性，老题库缺列时回退 q.id。
+        final rankCols = (await db.rawQuery(
+          "PRAGMA review_scope_bank.table_info('Question')",
+        )).map((r) => r['name']?.toString()).toSet();
+        final hasHf = rankCols.contains('high_frequency');
+        final hasYear = rankCols.contains('year');
+        final hasSort = rankCols.contains('sort');
+        final hasFilterType = rankCols.contains('filter_type');
+        final orderParts = <String>[
+          if (hasHf)
+            "CASE WHEN COALESCE(q.high_frequency,'')='' OR CAST(q.high_frequency AS INTEGER)<=0 THEN 1 ELSE 0 END",
+          if (hasHf) 'CAST(q.high_frequency AS INTEGER) DESC',
+          if (hasYear) 'CAST(q.year AS INTEGER) DESC',
+          if (hasSort) 'CAST(q.sort AS INTEGER) ASC',
+          'q.id ASC',
+        ];
+        final orderBy = orderParts.join(', ');
+        // WP4-12 存疑题隔离：不打高频、不进新题池，但题库保留供直接阅读。
+        final doubtfulFilter = hasFilterType
+            ? " AND COALESCE(q.filter_type,'')<>'doubtful'"
+            : '';
         Future<List<String>> load(String after, int take) async {
           final rows = await db.rawQuery(
-            "SELECT DISTINCT q.id FROM $from LEFT JOIN main.Question uq ON uq.id=q.id LEFT JOIN main.SpacedReviewItem sr ON sr.item_id=q.id WHERE $filter AND COALESCE(uq.cut_question,'0') NOT IN ('1','cutted') AND COALESCE(uq.status,0)!=3 AND COALESCE(sr.state,0)=0 AND q.id>? ORDER BY q.id LIMIT ?",
+            "SELECT DISTINCT q.id FROM $from LEFT JOIN main.Question uq ON uq.id=q.id LEFT JOIN main.SpacedReviewItem sr ON sr.item_id=q.id WHERE $filter AND COALESCE(uq.cut_question,'0') NOT IN ('1','cutted') AND COALESCE(uq.status,0)!=3 AND COALESCE(sr.state,0)=0 AND q.id>?$doubtfulFilter ORDER BY $orderBy LIMIT ?",
             [...args, after, take],
           );
           return rows.map((r) => r['id'] as String).toList();

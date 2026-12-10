@@ -8,6 +8,9 @@
 //
 // 隔离范围：learner_id + item_id + item_version + sandbox
 // 投影与事件严格同范围，不允许跨学习者/跨版本/跨 sandbox 串用。
+import 'dart:convert';
+
+import '../../db/qixue_backup.dart';
 import 'qixue_bridge.dart';
 import 'qixue_store.dart';
 
@@ -415,6 +418,23 @@ class QixueAnswerFlow {
             );
         dueAtMs = task?['due_at_ms'] as int?;
         reason = task?['reason'] as String?;
+        String? retentionTaskId;
+        int? retentionStage;
+        // 确定答对：Core 把长期记忆保持排入 retention_queue（EXPERIMENT，3/7/14/30 天）。
+        // 纠错链优先；无纠错任务时，用长期保持任务驱动到期调度。两条链对同题互斥。
+        if (task == null) {
+          final rq = (proj['retention_queue'] as List?) ?? const [];
+          final rt = rq.cast<Map<String, dynamic>?>().firstWhere(
+                (t) => t != null && t['item_id'] == itemId,
+                orElse: () => null,
+              );
+          if (rt != null) {
+            dueAtMs = (rt['due_at_ms'] as num?)?.toInt();
+            reason = 'RETENTION';
+            retentionTaskId = rt['task_id'] as String?;
+            retentionStage = (rt['stage'] as num?)?.toInt();
+          }
+        }
 
         final wrongList = (proj['wrong'] as List?) ?? const [];
         await store.upsertProjection(txn, {
@@ -424,11 +444,22 @@ class QixueAnswerFlow {
           'sandbox': sandbox ? 1 : 0,
           'due_at_ms': dueAtMs,
           'reason': reason,
-          'trigger_id': task?['trigger_id'],
+          'trigger_id': retentionTaskId ?? task?['trigger_id'],
           'mistakes': wrongList.where((w) => w['item_id'] == itemId).length,
           'updated_at_ms': DateTime.now().millisecondsSinceEpoch,
         });
+        // 长期保持阶段与算法版本留痕（列存在才写，兼容旧 schema）。
+        if (retentionStage != null) {
+          await store.setMeta(txn, qixueRetentionStageMetaKey(itemId), retentionStage.toString());
+          await store.setMeta(txn, qixueRetentionAlgoMetaKey(), 'retention-template-v1');
+        }
         await store.setMeta(txn, 'last_event_id', eid);
+        // 判分键随事件一并归档：恢复后可仅凭 qx_attempt + Core 重算派生调度。
+        await store.setMeta(
+          txn,
+          qixueQuestionKeyMetaKey(itemId, itemVersion),
+          jsonEncode(questionKey.toJson()),
+        );
       });
     } on _AbortTx catch (e) {
       if (e.reason == 'conflict') {

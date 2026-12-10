@@ -1,5 +1,6 @@
 import 'question.dart';
 import 'spaced_review_item.dart';
+import '../services/daily_plan_policy.dart';
 
 /// 每日抽题刷题队列中的单项
 class DailyReviewQueueItem {
@@ -130,6 +131,22 @@ class DailyReviewSummary {
   final int poolLearningCount;
   final int poolMasteredCount;
 
+  // ---- WP4 每日任务与统计补齐（全部可选，带默认值，兼容旧构造） ----
+  /// 逾期未完成复习数（单独计数，优先处理）
+  final int overdueCount;
+  /// 用户可调的每日时间预算，默认 45/35/20
+  final DailyTimeBudget timeBudget;
+  /// 经到期/积压重分配后的有效预算
+  final BudgetAllocation? budgetAllocation;
+  /// 当前题库可读标签
+  final String currentBankLabel;
+  /// 学习目标可读标签
+  final String learningGoalLabel;
+  /// 题库覆盖率（首学/合格/存疑单列）
+  final CoverageStats? coverage;
+  /// 首做 vs 复测独立口径 + 蒙对/模糊/高自信错误
+  final AccuracyBreakdown? accuracy;
+
   const DailyReviewSummary({
     required this.planId,
     required this.planName,
@@ -148,6 +165,13 @@ class DailyReviewSummary {
     this.poolFlashcardCount = 0,
     this.poolLearningCount = 0,
     this.poolMasteredCount = 0,
+    this.overdueCount = 0,
+    this.timeBudget = const DailyTimeBudget(),
+    this.budgetAllocation,
+    this.currentBankLabel = '',
+    this.learningGoalLabel = '',
+    this.coverage,
+    this.accuracy,
   });
 
   int get totalRemaining => remainingDueCount + remainingNewCount;
